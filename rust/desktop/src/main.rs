@@ -1,15 +1,21 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod debugger;
 mod documents;
+mod extensions;
+mod imports;
 mod scanner;
+mod settings;
 mod shell;
 mod theme;
 mod tutorial;
 mod views;
+#[path = "../assets/window_icon.rs"]
+mod window_icon;
 
-use ce_core::{Editor, Error, Patch, Result, Search, Snapshot, Table};
+use ce_core::{Editor, Error, Patch, Result, Snapshot, Table};
 pub(crate) use documents::FileTask;
-use documents::{FileDialog, FileJob, LiveSession, NativeDialog};
+use documents::{Confirmation, FileDialog, FileJob, Launch, LiveSession, NativeDialog};
 use eframe::egui;
 use scanner::Scanner;
 use std::{
@@ -17,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tutorial::Tutorial;
-use views::Views;
+use views::{TargetChange, Views};
 
 fn main() -> eframe::Result {
     let launch = match Launch::parse(std::env::args_os().skip(1)) {
@@ -30,88 +36,29 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1250.0, 790.0])
-            .with_min_inner_size([920.0, 640.0])
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size(shell::minimum_window_size())
             .with_icon(shell::app_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     eframe::run_native(
-        "Cheat Engine · Rust 工作台",
+        concat!("Cheat Engine · Rust ", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
             let mut studio = Studio::default();
-            match launch {
-                Launch::Welcome => {}
-                Launch::Tutorial => studio.start_tutorial(),
-                Launch::Snapshot { path, base } => {
-                    studio.load_snapshot(path, base, false);
+            match settings::Store::open() {
+                Ok((store, settings)) => {
+                    studio.settings_store = store;
+                    studio.settings = settings;
                 }
-                Launch::Live(path) => studio.connect_live(path),
+                Err(error) => studio.error(format!("{error} 已保留原设置，本次使用默认配置。")),
             }
+            launch.run(&mut studio);
             Ok(Box::new(studio))
         }),
     )
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-enum Launch {
-    #[default]
-    Welcome,
-    Tutorial,
-    Snapshot {
-        path: PathBuf,
-        base: u64,
-    },
-    Live(PathBuf),
-}
-
-impl Launch {
-    fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option<Self>> {
-        let mut args = args.into_iter();
-        let Some(command) = args.next() else {
-            return Ok(Some(Self::Welcome));
-        };
-        let launch = match command.to_str() {
-            Some("--tutorial") => Self::Tutorial,
-            Some("--open") => {
-                let path = args
-                    .next()
-                    .ok_or_else(|| invalid("请为 --open 指定路径。"))?;
-                let base = match args.next() {
-                    Some(option) if option == "--base" => ce_core::parse_address(
-                        args.next()
-                            .as_deref()
-                            .and_then(std::ffi::OsStr::to_str)
-                            .ok_or_else(|| invalid("请为 --base 指定十六进制地址。"))?,
-                    )?,
-                    Some(_) => return Err(invalid("打开快照支持可选的 --base 参数。")),
-                    None => 0,
-                };
-                Self::Snapshot {
-                    path: path.into(),
-                    base,
-                }
-            }
-            Some("--live") => Self::Live(
-                args.next()
-                    .ok_or_else(|| invalid("请为 --live 指定路径。"))?
-                    .into(),
-            ),
-            Some("--help" | "-h") => {
-                println!(
-                    "ce-rs [--tutorial | --open <路径> [--base <十六进制地址>] | --live <路径>]"
-                );
-                return Ok(None);
-            }
-            _ => return Err(invalid("未知参数。使用 --help 查看启动选项。")),
-        };
-        if args.next().is_some() {
-            return Err(invalid("多余的启动参数。"));
-        }
-        Ok(Some(launch))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -122,15 +69,19 @@ enum Tab {
     Table,
     Pointers,
     Analysis,
+    Debug,
+    Extensions,
 }
 
 impl Tab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Scan,
         Self::Memory,
         Self::Table,
         Self::Pointers,
         Self::Analysis,
+        Self::Debug,
+        Self::Extensions,
     ];
 
     const fn label(self) -> &'static str {
@@ -140,24 +91,10 @@ impl Tab {
             Self::Table => "地址表",
             Self::Pointers => "指针搜索",
             Self::Analysis => "文件分析",
+            Self::Debug => "调试器",
+            Self::Extensions => "脚本与扩展",
         }
     }
-}
-
-enum Confirmation {
-    StartTutorial,
-    ResetTutorial,
-    ReplaceSnapshot {
-        image: Snapshot,
-        path: PathBuf,
-        preserve_scan: bool,
-    },
-    ReplaceWithLive(Box<LiveSession>),
-    ReplaceScanSession(Search, PathBuf),
-    ReplaceTable(ce_core::TableImport, PathBuf),
-    Overwrite(FileTask, PathBuf),
-    Close,
-    DisconnectLive,
 }
 
 struct Status {
@@ -167,8 +104,16 @@ struct Status {
 
 struct Studio {
     tab: Tab,
+    settings: settings::Settings,
+    settings_store: settings::Store,
+    shell: shell::Shell,
+    debugger: debugger::Debugger,
+    extensions: extensions::Extensions,
+    imports: imports::Imports,
+    origin_label: Option<String>,
     editor: Option<Editor>,
     active_path: Option<PathBuf>,
+    workspace_path: Option<PathBuf>,
     table: Table,
     table_path: Option<PathBuf>,
     table_dirty: bool,
@@ -184,7 +129,6 @@ struct Studio {
     confirmation: Option<Confirmation>,
     warnings: Vec<String>,
     show_warnings: bool,
-    show_shortcuts: bool,
     allow_close: bool,
     status: Status,
     freeze_at: Instant,
@@ -194,8 +138,16 @@ impl Default for Studio {
     fn default() -> Self {
         Self {
             tab: Tab::default(),
+            settings: settings::Settings::default(),
+            settings_store: settings::Store::default(),
+            shell: shell::Shell::default(),
+            debugger: debugger::Debugger::default(),
+            extensions: extensions::Extensions::default(),
+            imports: imports::Imports::default(),
+            origin_label: None,
             editor: None,
             active_path: None,
+            workspace_path: None,
             table: Table::default(),
             table_path: None,
             table_dirty: false,
@@ -211,10 +163,9 @@ impl Default for Studio {
             confirmation: None,
             warnings: Vec::new(),
             show_warnings: false,
-            show_shortcuts: false,
             allow_close: false,
             status: Status {
-                message: "准备就绪".into(),
+                message: "准备就绪    拖放快照或按 Ctrl+T 打开交互教程".into(),
                 is_error: false,
             },
             freeze_at: Instant::now(),
@@ -254,13 +205,17 @@ impl Studio {
     }
 
     pub(crate) fn can_refresh_table_freezes(&self) -> bool {
-        self.can_apply_patches()
-            && self.confirmation.is_none()
-            && self.file_dialog.is_none()
-            && self.native_dialog.is_none()
+        self.can_apply_patches() && !self.modal_open()
     }
 
     pub(crate) fn apply_patches(&mut self, patches: Vec<Patch>) -> Result<bool> {
+        self.check_frozen_patches(&patches)?;
+        self.commit_patches(patches)
+    }
+
+    // Internal commit point for preflighted manual writes, direct record
+    // edits and corrections produced by the freeze planner.
+    fn commit_patches(&mut self, patches: Vec<Patch>) -> Result<bool> {
         if !self.can_apply_patches() {
             return Err(invalid("当前数据源暂不可写。"));
         }
@@ -293,32 +248,62 @@ impl Studio {
         self.editor.as_ref().is_some_and(Editor::is_dirty)
     }
 
-    fn modal_open(&self) -> bool {
+    fn shell_modal_open(&self) -> bool {
         self.file_dialog.is_some()
             || self.native_dialog.is_some()
             || self.confirmation.is_some()
             || self.show_warnings
-            || self.show_shortcuts
+            || self.shell.modal_open()
+    }
+
+    fn modal_open(&self) -> bool {
+        self.shell_modal_open()
+            || self.imports_modal_open()
             || self.has_structure_modal()
+            || self.has_pointer_modal()
+            || self.has_scan_modal()
+            || self.has_record_modal()
+            || self.has_debugger_modal()
+            || self.has_extension_modal()
     }
 
     fn replace_target(&mut self, image: Snapshot, path: Option<PathBuf>, preserve_scan: bool) {
-        if !preserve_scan {
-            self.scanner.clear();
+        let change = self.classify_change(&image, path.is_some(), preserve_scan);
+        if change == TargetChange::SameLayout {
+            self.remember_scan_source();
+        } else {
+            self.workspace_path = None;
+            // Conditions can be entered before opening the first data source.
+            // Sessions, workspaces and tutorials install their own scan state.
+            if self.snapshot().is_some() {
+                self.scanner.clear();
+            }
         }
         self.editor = Some(Editor::new(image));
         self.active_path = path;
+        self.origin_label = None;
         self.tutorial = None;
         self.live = None;
-        self.jump_address = None;
-        self.target_changed();
+        self.target_changed(change);
     }
 
     fn edit_history(&mut self, redo: bool) {
-        if self.live.is_none()
-            && self.file_job.is_none()
-            && let Some(editor) = self.editor.as_mut()
-        {
+        if self.live.is_some() || self.file_job.is_some() {
+            return;
+        }
+        let Some(patches) = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.history_patches(redo))
+        else {
+            return;
+        };
+        if let Err(error) = self.check_frozen_patches(patches) {
+            let action = if redo { "重做" } else { "撤销" };
+            self.error(format!("无法{action}快照编辑 · {error}"));
+            return;
+        }
+        if let Some(editor) = self.editor.as_mut() {
             let changed = if redo { editor.redo() } else { editor.undo() };
             if changed {
                 self.notice(if redo {
@@ -333,7 +318,23 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(error) = self.settings_store.save(&self.settings) {
+            eprintln!("无法保留设置 · {error}");
+        }
+    }
+}
+
+impl Studio {
+    /// The same pass is exercised by the native shell and event-driven UI tests.
+    fn frame(&mut self, ctx: &egui::Context) {
+        views::custom::sync(ctx, &mut self.settings.numeric_presets);
         self.poll_file_job();
+        self.poll_debugger(ctx);
+        self.poll_extensions(ctx);
         self.poll_native_dialog();
         self.poll_structure_job(ctx);
         self.poll_live(ctx);
@@ -341,46 +342,22 @@ impl eframe::App for Studio {
         if self.can_refresh_table_freezes() && self.has_table_freezes() {
             let now = Instant::now();
             if now >= self.freeze_at {
-                self.freeze_at = now + Duration::from_millis(350);
+                self.freeze_at = now + Duration::from_millis(self.settings.freeze_ms);
                 self.refresh_table_freezes();
             }
             ctx.request_repaint_after(self.freeze_at.saturating_duration_since(now));
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.file_job.is_some() || self.structure_job_running() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.notice("等待读写文件完成后再关闭。");
-            } else if self.snapshot_dirty()
-                || self.table_dirty
-                || self.has_unsaved_structure()
-                || self.live.as_ref().is_some_and(LiveSession::pending)
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.confirmation = Some(Confirmation::Close);
-            }
+            self.request_close(ctx);
         }
         if !self.modal_open() && self.file_job.is_none() {
-            self.shortcuts(ctx);
+            self.accept_drop(ctx);
+            if !self.modal_open() && self.file_job.is_none() && !egui::Popup::is_any_open(ctx) {
+                self.shortcuts(ctx);
+            }
         }
-        self.header(ctx);
-        self.footer(ctx);
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::PAPER)
-                    .inner_margin(egui::Margin::symmetric(24, 16)),
-            )
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(self.file_job.is_none(), |ui| match self.tab {
-                    Tab::Scan if self.editor.is_none() => self.welcome(ui),
-                    Tab::Scan => self.scanner_view(ui),
-                    Tab::Memory => self.memory_view(ui),
-                    Tab::Table => self.table_view(ui),
-                    Tab::Pointers => self.pointers_view(ui),
-                    Tab::Analysis => self.analysis_view(ui),
-                });
-            });
+        self.workspace_ui(ctx);
         self.dialogs(ctx);
         if self.file_job.is_some() || self.native_dialog.is_some() {
             ctx.request_repaint_after(Duration::from_millis(35));
@@ -397,24 +374,4 @@ fn display_error(message: &str) -> &str {
         .strip_prefix("invalid input: ")
         .or_else(|| message.strip_prefix("invalid data: "))
         .unwrap_or(message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desktop_launch_selects_explicit_source() -> Result<()> {
-        let args = ["--open", "中文路径.bin", "--base", "FF00"];
-        assert_eq!(
-            Launch::parse(args.into_iter().map(Into::into))?,
-            Some(Launch::Snapshot {
-                path: "中文路径.bin".into(),
-                base: 0xFF00,
-            })
-        );
-        assert!(Launch::parse(["--live"].into_iter().map(Into::into)).is_err());
-        assert!(Launch::parse(["--tutorial", "extra"].into_iter().map(Into::into)).is_err());
-        Ok(())
-    }
 }

@@ -1,5 +1,10 @@
+mod debugger;
+mod extensions;
+mod imports;
+mod inspect;
 mod live_commands;
 mod offline;
+mod records;
 
 use anyhow::{Context, Result, ensure};
 use ce_core::{Kind, Snapshot, ValueType, parse_address};
@@ -26,8 +31,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 核对并迁移原版 CE 的指针结果与已保存扫描
+    Import {
+        #[command(subcommand)]
+        command: imports::ImportCommand,
+    },
+    /// 管理主动发布的协作调试目标，检查断点与跟踪记录
+    Debug {
+        #[command(subcommand)]
+        command: debugger::DebugCommand,
+    },
     /// 生成可重复使用的练习快照，或发布练习缓冲区
     Demo(live_commands::DemoArgs),
+    /// 离线 Lua 5.4 脚本预览，修改仅可另存新文件
+    Lua(extensions::LuaArgs),
+    /// 安装、审核或运行离线数据插件
+    Plugin(extensions::PluginArgs),
     /// 扫描一份快照，可以继续用多份快照筛选
     Scan(offline::ScanArgs),
     /// 查看原始字节或按类型读取值
@@ -38,6 +57,16 @@ enum Command {
     Table {
         #[command(subcommand)]
         command: offline::TableCommand,
+    },
+    /// 比较快照和检查转储内容
+    Inspect {
+        #[command(subcommand)]
+        command: inspect::InspectCommand,
+    },
+    /// 管理地址表记录、分组和多条编辑
+    Records {
+        #[command(subcommand)]
+        command: records::RecordCommand,
     },
     /// 在离线快照中搜索指针链并复核结果
     Pointers(offline::PointerArgs),
@@ -70,6 +99,12 @@ fn main() -> ExitCode {
 
 fn execute(cli: &Cli) -> Result<()> {
     let output = match &cli.command {
+        Command::Import { command } => imports::run(command)?,
+        Command::Debug { command } => return debugger::run(command, cli.json),
+        Command::Lua(args) => extensions::lua(args)?,
+        Command::Plugin(args) => extensions::plugin(args)?,
+        Command::Inspect { command } => inspect::run(command)?,
+        Command::Records { command } => records::run(command)?,
         Command::Demo(args) => return live_commands::demo(args, cli.json),
         Command::Scan(args) => offline::scan(args)?,
         Command::Dump(args) => offline::dump(args)?,
@@ -103,7 +138,7 @@ fn load(path: &std::path::Path, base: u64) -> Result<Snapshot> {
 
 #[derive(Args)]
 struct TypeArgs {
-    /// 数据类型，如 u32、i64、f32、utf8、utf16、bytes、bits
+    /// 数据类型，如 u32、i64、f32、utf8、utf16、bytes、bits、u16be、i32le:2、f64be
     #[arg(long = "type", value_name = "类型", default_value = "u32")]
     kind: Kind,
     #[command(flatten)]

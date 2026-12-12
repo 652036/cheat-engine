@@ -1,101 +1,151 @@
-use ce_core::{Error, Kind, Patch, Snapshot, ValueType, parse_address};
-use eframe::egui::{self, Key, Modifiers};
+//! Bounded, page-independent cursor and selection state for the byte inspector.
 
-use crate::{Studio, theme};
+mod editor;
+mod find;
+mod grid;
+mod inspector;
+mod io;
+mod navigation;
 
-use super::{TypeInput, empty, feedback, hex_field};
+use crate::{FileTask, Studio, theme};
+use ce_core::{Kind, LegacyEncoding, Snapshot, ValueType};
+use eframe::egui;
+use std::collections::{BTreeSet, VecDeque};
+
+use super::{TypeInput, analysis::jobs::Job};
+use find::Finder;
+
+fn text_kinds() -> impl Iterator<Item = (Kind, &'static str)> {
+    [(Kind::Utf8, "UTF-8"), (Kind::Utf16, "UTF-16 LE")]
+        .into_iter()
+        .chain(
+            LegacyEncoding::ALL
+                .into_iter()
+                .map(|encoding| (Kind::CodePage(encoding), encoding.label())),
+        )
+}
 
 const MAX_PATCH_BYTES: usize = 4096;
+const MAX_HISTORY: usize = 128;
 
 #[derive(Default)]
 pub(super) struct MemoryView {
     selected: Option<u64>,
+    anchor: Option<u64>,
+    relative_to: Option<u64>,
+    bookmarks: BTreeSet<u64>,
+    back: VecDeque<u64>,
+    forward: Vec<u64>,
+    first_row: usize,
+    dimensions: (usize, usize),
+    reveal: bool,
+    dragging_from: Option<u64>,
+    reference: Option<Snapshot>,
+    reference_path: Option<std::path::PathBuf>,
+    pub(super) io: Job<io::MemoryEvent>,
+    pending_save: Option<(std::path::PathBuf, io::SaveRange)>,
+    finder: Finder,
     address_input: String,
+    span_input: String,
     raw_input: String,
+    edit_focus: Option<editor::EditFocus>,
     value_input: String,
     ty: TypeInput,
     hex: bool,
+    big_endian_preview: bool,
+    text_preview: Option<Kind>,
     message: String,
 }
 
 impl Studio {
     pub(crate) fn memory_view(&mut self, ui: &mut egui::Ui) {
-        let Some(image) = self.editor.as_ref().map(|editor| editor.image().clone()) else {
-            empty(
-                ui,
-                "尚未打开快照",
-                "打开快照、载入教程或连接协作调试缓冲区后，即可查看字节与数值。",
-            );
+        if self.modal_open() {
+            ui.disable();
+        }
+        let Some(image) = self.snapshot().cloned() else {
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    theme::section(ui, "内存查看");
+                    ui.label(theme::muted("请打开一个数据源。"));
+                    for (task, text) in [
+                        (FileTask::OpenSnapshot, "打开快照…"),
+                        (FileTask::OpenDump, "打开转储…"),
+                    ] {
+                        if theme::quiet(ui, text).clicked() {
+                            self.open_file_dialog(task);
+                        }
+                    }
+                });
+            });
             return;
         };
-        let can_edit = self.can_apply_patches();
         let mut state = std::mem::take(&mut self.views.memory);
-        if let Some(address) = self.jump_address.take() {
-            if image.offset(address).is_ok() {
-                state.select(address);
-            } else {
-                state.message = "要跳转的地址不在当前快照范围内。".into();
-            }
-        }
         if state
             .selected
             .is_none_or(|address| image.offset(address).is_err())
         {
             state.select(image.base());
         }
-
+        if let Some(address) = self.jump_address.take() {
+            if image.offset(address).is_ok() {
+                state.jump(address);
+            } else {
+                state.message = "要跳转的地址不在当前快照范围内。".into();
+            }
+        }
+        state.poll_find(ui.ctx(), &image);
         let width = ui.available_width();
-        let side_width = (width * 0.34).clamp(332.0, 392.0);
-        let split = width >= 770.0;
-        let columns = if split && width - side_width < 674.0 {
-            8
+        let side_width = (width * 0.30).clamp(326.0, 380.0);
+        let split = width >= 745.0;
+        let grid_width = if split {
+            width - side_width - ui.spacing().item_spacing.x
         } else {
-            16
+            width
         };
-        let rows = ((ui.available_height() - 185.0) / 25.0)
+        let columns = if grid_width >= 690.0 { 16 } else { 8 };
+        state.navigation(ui, self, &image);
+        let height = ui.available_height().max(200.0);
+        let rows = ((height - 107.0) / grid::ROW_HEIGHT)
             .floor()
-            .clamp(8.0, 16.0) as usize;
-        let page_bytes = columns * rows;
+            .clamp(4.0, 256.0) as usize;
+        state.keyboard(ui, &image, columns, rows);
+
         let mut patch = None;
-        state.navigation(ui, &image, page_bytes);
-        ui.add_space(9.0);
-        egui::ScrollArea::vertical()
-            .id_salt("memory_view")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let writeable = |address, len| {
-                    self.live
-                        .as_ref()
-                        .map_or(can_edit, |_| self.can_write_range(address, len))
-                };
-                if split {
-                    ui.horizontal_top(|ui| {
-                        let gutter = ui.spacing().item_spacing.x;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(width - side_width - gutter, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                state.byte_grid(ui, &image, columns, page_bytes);
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(side_width, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                patch = state.edit_panel(ui, &image, can_edit, writeable);
-                                ui.add_space(9.0);
-                                state.inspect(ui, &image);
-                            },
-                        );
-                    });
-                } else {
-                    patch = state.edit_panel(ui, &image, can_edit, writeable);
-                    ui.add_space(9.0);
-                    state.byte_grid(ui, &image, columns, page_bytes);
-                    ui.add_space(9.0);
-                    state.inspect(ui, &image);
-                }
+        let mut show_editor = |state: &mut MemoryView, ui: &mut egui::Ui, studio: &Studio| {
+            let can_edit = studio.can_apply_patches();
+            patch = state.edit_panel(ui, &image, can_edit, |address, len| {
+                studio
+                    .live
+                    .as_ref()
+                    .map_or(can_edit, |_| studio.can_write_range(address, len))
             });
+            state.inspect(ui, &image);
+        };
+        if split {
+            ui.horizontal_top(|ui| {
+                let layout = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(egui::vec2(grid_width, height), layout, |ui| {
+                    state.byte_grid(ui, &image, columns, rows);
+                    state.selection_tools(ui, self, &image);
+                });
+                ui.allocate_ui_with_layout(egui::vec2(side_width, height), layout, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("memory_sidebar")
+                        .auto_shrink([false, false])
+                        .max_height(height)
+                        .show(ui, |ui| show_editor(&mut state, ui, self));
+                });
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("memory_single_column")
+                .show(ui, |ui| {
+                    state.byte_grid(ui, &image, columns, rows);
+                    state.selection_tools(ui, self, &image);
+                    show_editor(&mut state, ui, self);
+                });
+        }
         self.views.memory = state;
         if let Some(patch) = patch {
             match self.apply_patches(vec![patch]) {
@@ -114,431 +164,166 @@ impl Studio {
 }
 
 impl MemoryView {
+    /// Retain only address-space navigation and display preferences when the
+    /// shell explicitly identifies a new sample of the same logical source.
+    pub(super) fn same_layout_changed(&mut self) {
+        self.dragging_from = None;
+        self.edit_focus = None;
+        self.reference = None;
+        self.reference_path = None;
+        self.io = Job::default();
+        self.pending_save = None;
+        self.finder = Finder::default();
+        self.raw_input.clear();
+        self.value_input.clear();
+        self.message.clear();
+        if let Some((_, length)) = self.selection() {
+            self.address_input = format!("{:016X}", self.selected.unwrap_or_default());
+            self.span_input = length.to_string();
+        } else {
+            self.address_input.clear();
+            self.span_input.clear();
+        }
+    }
+
+    pub(super) fn selection(&self) -> Option<(u64, usize)> {
+        let cursor = self.selected?;
+        let anchor = self.anchor.unwrap_or(cursor);
+        Some((anchor.min(cursor), anchor.abs_diff(cursor) as usize + 1))
+    }
+
+    fn start_or(&self, fallback: u64) -> u64 {
+        self.selection().map_or(fallback, |(address, _)| address)
+    }
+
     fn select(&mut self, address: u64) {
-        if self.selected != Some(address) {
+        self.set_range(address, address);
+    }
+
+    fn set_range(&mut self, anchor: u64, address: u64) {
+        if self.selected != Some(address) || self.anchor != Some(anchor) {
             self.raw_input.clear();
             self.value_input.clear();
+            self.finder.cancel();
         }
         self.selected = Some(address);
+        self.anchor = Some(anchor);
         self.address_input = format!("{address:016X}");
+        self.span_input = (anchor.abs_diff(address) + 1).to_string();
         self.message.clear();
+        self.reveal = true;
     }
 
-    fn navigation(&mut self, ui: &mut egui::Ui, image: &Snapshot, page_bytes: usize) {
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let offset = self
-                .selected
-                .and_then(|address| image.offset(address).ok())
-                .unwrap_or(0);
-            let page = offset / page_bytes;
-            let pages = image.len().div_ceil(page_bytes);
-            ui.horizontal_wrapped(|ui| {
-                theme::section(ui, "快照内存");
-                ui.separator();
-                ui.label("地址");
-                let address = ui.add(hex_field(&mut self.address_input, "十六进制地址", 144.0));
-                if ui.is_enabled()
-                    && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::G))
-                {
-                    address.request_focus();
-                }
-                if theme::primary(ui, "跳转")
-                    .on_hover_text("Ctrl+G 聚焦地址")
-                    .clicked()
-                    || (ui.is_enabled()
-                        && address.lost_focus()
-                        && ui.input(|input| input.key_pressed(Key::Enter)))
-                {
-                    match parse_address(&self.address_input)
-                        .and_then(|address| image.offset(address).map(|_| address))
-                    {
-                        Ok(address) => self.select(address),
-                        Err(error) => self.message = format!("无法跳转：{error}"),
-                    }
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(page > 0, egui::Button::new("上一页"))
-                    .clicked()
-                {
-                    self.select(image.base() + ((page - 1) * page_bytes) as u64);
-                }
-                if ui
-                    .add_enabled(page + 1 < pages, egui::Button::new("下一页"))
-                    .clicked()
-                {
-                    self.select(image.base() + ((page + 1) * page_bytes) as u64);
-                }
-                ui.label(theme::muted(format!("第 {} / {} 页", page + 1, pages)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(theme::mono(format!(
-                        "{:X}–{:X}",
-                        image.base(),
-                        image.last()
-                    )));
-                });
-            });
-        });
-    }
-
-    fn byte_grid(
-        &mut self,
-        ui: &mut egui::Ui,
-        image: &Snapshot,
-        columns: usize,
-        page_bytes: usize,
-    ) {
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let selected = self.selected.unwrap_or(image.base());
-            let offset = (selected - image.base()) as usize;
-            let start = offset / page_bytes * page_bytes;
-            let end = (start + page_bytes).min(image.len());
-            let ascii_width = 8.0 * columns as f32;
-            ui.horizontal(|ui| {
-                theme::section(ui, "十六进制");
-                ui.label(theme::muted(format!("{} 字节", end - start)));
-            });
-            ui.add_space(5.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("memory_hex")
-                .show(ui, |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(2.0, 1.0);
-                    egui::Grid::new("memory_grid")
-                        .spacing([3.0, 2.0])
-                        .min_col_width(0.0)
-                        .min_row_height(0.0)
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.add_sized([127.0, 24.0], egui::Label::new(theme::muted("地址")));
-                            grid_gap(ui, 24.0, 5.0);
-                            for column in 0..columns {
-                                if column > 0 && column % 4 == 0 {
-                                    grid_gap(ui, 24.0, 3.0);
-                                }
-                                ui.add_sized(
-                                    [20.0, 24.0],
-                                    egui::Label::new(
-                                        theme::mono(format!("{column:X}")).color(theme::MUTED),
-                                    ),
-                                );
-                            }
-                            grid_gap(ui, 24.0, 5.0);
-                            ui.add_sized(
-                                [ascii_width, 24.0],
-                                egui::Label::new(theme::muted("ASCII")),
-                            );
-                            ui.end_row();
-                            for (row, bytes) in
-                                image.bytes()[start..end].chunks(columns).enumerate()
-                            {
-                                let address = image.base() + (start + row * columns) as u64;
-                                ui.add_sized(
-                                    [127.0, 23.0],
-                                    egui::Label::new(
-                                        theme::mono(format!("{address:016X}")).color(theme::MUTED),
-                                    ),
-                                );
-                                grid_gap(ui, 23.0, 5.0);
-                                let mut ascii = String::with_capacity(columns);
-                                for column in 0..columns {
-                                    if column > 0 && column % 4 == 0 {
-                                        grid_gap(ui, 23.0, 3.0);
-                                    }
-                                    let Some(byte) = bytes.get(column) else {
-                                        ui.add_sized([20.0, 22.0], egui::Label::new(""));
-                                        continue;
-                                    };
-                                    let address = address + column as u64;
-                                    let is_selected = address == selected;
-                                    let color = if is_selected {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        theme::INK
-                                    };
-                                    let button = egui::Button::new(
-                                        theme::mono(format!("{byte:02X}")).color(color),
-                                    )
-                                    .small()
-                                    .min_size(egui::vec2(20.0, 22.0));
-                                    let button = if is_selected {
-                                        button.fill(theme::ACCENT)
-                                    } else {
-                                        button.frame(false)
-                                    };
-                                    if ui
-                                        .add(button)
-                                        .on_hover_text(format!("地址 {address:016X}"))
-                                        .clicked()
-                                    {
-                                        self.select(address);
-                                    }
-                                    ascii.push(if byte.is_ascii_graphic() || *byte == b' ' {
-                                        char::from(*byte)
-                                    } else {
-                                        '.'
-                                    });
-                                }
-                                grid_gap(ui, 23.0, 5.0);
-                                ui.add_sized(
-                                    [ascii_width, 23.0],
-                                    egui::Label::new(theme::mono(ascii).color(theme::MUTED)),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                });
-        });
-    }
-
-    fn inspect(&mut self, ui: &mut egui::Ui, image: &Snapshot) {
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let address = self.selected.unwrap_or(image.base());
-            theme::section(ui, "数值解释");
-            ui.horizontal(|ui| {
-                ui.label(theme::mono(format!("{address:016X}")));
-                ui.label(theme::muted("小端序"));
-            });
-            ui.add_space(5.0);
-            let value_width = (ui.available_width() - 45.0).max(162.0);
-            egui::Grid::new("memory_interpretations")
-                .min_col_width(0.0)
-                .min_row_height(0.0)
-                .striped(true)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    for (kind, label) in [
-                        (Kind::U8, "U8"),
-                        (Kind::I8, "I8"),
-                        (Kind::U16, "U16"),
-                        (Kind::I16, "I16"),
-                        (Kind::U32, "U32"),
-                        (Kind::I32, "I32"),
-                        (Kind::U64, "U64"),
-                        (Kind::I64, "I64"),
-                        (Kind::F32, "F32"),
-                        (Kind::F64, "F64"),
-                    ] {
-                        let value = ValueType::new(kind, 1).and_then(|ty| {
-                            image
-                                .read(address, ty.width())
-                                .and_then(|bytes| ty.format(bytes, self.hex && kind.is_int()))
-                        });
-                        ui.label(theme::muted(label));
-                        let exact = value.unwrap_or_else(|_| "—".into());
-                        let preview = number_preview(kind, &exact);
-                        let response = ui
-                            .add_sized(
-                                [value_width, 19.0],
-                                egui::Label::new(theme::mono(preview))
-                                    .truncate()
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text(&exact);
-                        response.context_menu(|ui| {
-                            if ui.button("复制完整值").clicked() {
-                                ui.ctx().copy_text(exact.clone());
-                                ui.close();
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
-            ui.add_space(4.0);
-            ui.checkbox(&mut self.hex, "整数使用十六进制");
-        });
-    }
-
-    fn edit_panel(
-        &mut self,
-        ui: &mut egui::Ui,
-        image: &Snapshot,
-        can_edit: bool,
-        can_write: impl Fn(u64, usize) -> bool,
-    ) -> Option<Patch> {
-        let address = self.selected.unwrap_or(image.base());
-        let mut result = None;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::section(ui, "编辑所选地址");
-                ui.label(theme::mono(format!("{address:016X}")));
-            });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("原始字节");
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.raw_input)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(145.0)
-                        .hint_text("例如 64 00 00 00")
-                        .char_limit(MAX_PATCH_BYTES * 3),
-                );
-                let bytes = self
-                    .raw_input
-                    .bytes()
-                    .filter(|byte| !byte.is_ascii_whitespace())
-                    .count()
-                    .div_ceil(2)
-                    .max(1);
-                let writable = can_write(address, bytes);
-                if ui
-                    .add_enabled(
-                        writable && !self.raw_input.trim().is_empty(),
-                        egui::Button::new("写入字节"),
-                    )
-                    .on_disabled_hover_text("该地址范围暂不可写。")
-                    .clicked()
-                    || (writable
-                        && input.lost_focus()
-                        && ui.input(|input| input.key_pressed(Key::Enter)))
-                {
-                    result = Some(parse_hex_patch(&self.raw_input).and_then(|bytes| {
-                        image.read(address, bytes.len())?;
-                        Ok(Patch { address, bytes })
-                    }));
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("按类型写入");
-                self.ty.ui(ui, "memory_edit_type", false);
-                if self.ty.kind.is_int() || self.ty.kind == Kind::Bits {
-                    ui.checkbox(&mut self.hex, "十六进制");
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("新值");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.value_input)
-                        .desired_width(146.0)
-                        .hint_text("输入新值")
-                        .char_limit(65_536),
-                );
-                if theme::quiet(ui, "读取当前值").clicked() {
-                    match self.ty.value_type().and_then(|ty| {
-                        image.read(address, ty.width()).and_then(|bytes| {
-                            ty.format(
-                                bytes,
-                                self.hex && (ty.kind().is_int() || ty.kind() == Kind::Bits),
-                            )
-                        })
-                    }) {
-                        Ok(value) => {
-                            self.value_input = value;
-                            self.message.clear();
-                        }
-                        Err(error) => self.message = format!("读取失败：{error}"),
-                    }
-                }
-                let writable = self
-                    .ty
-                    .value_type()
-                    .is_ok_and(|ty| can_write(address, ty.width()));
-                if ui
-                    .add_enabled(writable, egui::Button::new("写入数值"))
-                    .on_disabled_hover_text("该类型的数据范围暂不可写。")
-                    .clicked()
-                {
-                    result = Some(self.ty.value_type().and_then(|ty| {
-                        let old = image.read(address, ty.width())?;
-                        let hex = self.hex && (ty.kind().is_int() || ty.kind() == Kind::Bits);
-                        let bytes = ty.encode(&self.value_input, old, hex)?;
-                        Ok(Patch { address, bytes })
-                    }));
-                }
-            });
-            if !can_edit {
-                ui.label(theme::muted("当前数据源暂不可写。"));
+    fn jump(&mut self, address: u64) {
+        if let Some(previous) = self.selected
+            && previous != address
+        {
+            if self.back.len() == MAX_HISTORY {
+                self.back.pop_front();
             }
-            if let Some(Err(error)) = &result {
-                self.message = format!("无法写入：{error}");
-            } else if result.is_some() {
+            self.back.push_back(previous);
+            self.forward.clear();
+        }
+        self.select(address);
+    }
+
+    fn toggle_bookmark(&mut self, address: u64) {
+        if !self.bookmarks.remove(&address) {
+            if self.bookmarks.len() == MAX_HISTORY {
+                self.message = "此数据源已记录 128 个书签。".into();
+            } else {
+                self.bookmarks.insert(address);
+            }
+        }
+    }
+
+    fn selection_tools(&mut self, ui: &mut egui::Ui, studio: &mut Studio, image: &Snapshot) {
+        let Some((address, length)) = self.selection() else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::mono(format!("{address:016X}")));
+            ui.label("长度");
+            let len = ui.add(
+                egui::TextEdit::singleline(&mut self.span_input)
+                    .char_limit(10)
+                    .desired_width(66.0),
+            );
+            if theme::quiet(ui, "选取").clicked() || navigation::submitted(ui, &len) {
+                match self.span_input.trim().parse::<usize>() {
+                    Ok(n) if n != 0 && image.read(address, n).is_ok() => {
+                        self.set_range(address, address + (n - 1) as u64)
+                    }
+                    _ => self.message = "选区长度超出快照，请输入有效的十进制字节数。".into(),
+                }
+            }
+            ui.menu_button("复制", |ui| {
+                for (kind, label) in
+                    std::iter::once((Kind::Bytes, "十六进制字节")).chain(text_kinds())
+                {
+                    if ui.button(label).clicked() {
+                        self.copy(ui.ctx(), image, kind);
+                        ui.close();
+                    }
+                }
+                if ui.button("起始地址").clicked() {
+                    ui.ctx().copy_text(format!("{address:X}"));
+                    ui.close();
+                }
+            });
+            if ui
+                .add_enabled(!self.io.running(), egui::Button::new("另存选区…"))
+                .clicked()
+            {
+                self.pending_save = None;
+                studio.open_file_dialog(FileTask::SaveSelection);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if theme::quiet(ui, "加入地址表").clicked() {
+                let ty = match self.ty.value_type() {
+                    Ok(ty) if ty.width() == length || length == 1 => Ok(ty),
+                    _ => ValueType::new(Kind::Bytes, length),
+                };
+                match ty.and_then(|ty| {
+                    image.read(address, ty.width())?;
+                    Ok(ty)
+                }) {
+                    Ok(ty) => studio.add_inspected_value(address, ty, format!("地址 {address:X}")),
+                    Err(error) => self.message = error.to_string(),
+                }
+            }
+            if theme::quiet(ui, "查看指令").clicked() {
+                studio.inspect_instructions_at(address, (length > 1).then_some(length));
+            }
+            if theme::quiet(ui, "从此处分析结构").clicked() {
+                studio.inspect_structure_at(address);
+            }
+            let label = format!("已选 {length} 字节");
+            ui.label(theme::muted(label));
+        });
+    }
+
+    fn copy(&mut self, ctx: &egui::Context, image: &Snapshot, kind: Kind) {
+        let Some((address, len)) = self.selection() else {
+            return;
+        };
+        if len > 65_536 {
+            self.message = "复制上限为 64 KiB。较大选区请使用“另存选区”。".into();
+            return;
+        }
+        if kind == Kind::Utf16 && !len.is_multiple_of(2) {
+            self.message = "UTF-16 选区必须包含完整的两字节单元。".into();
+            return;
+        }
+        let units = if kind == Kind::Utf16 { len / 2 } else { len };
+        match ValueType::new(kind, units).and_then(|ty| ty.format(image.read(address, len)?, false))
+        {
+            Ok(value) => {
+                ctx.copy_text(value);
                 self.message.clear();
             }
-            if !self.message.is_empty() {
-                feedback(ui, &self.message);
-            }
-        });
-        result.and_then(std::result::Result::ok)
-    }
-}
-
-fn grid_gap(ui: &mut egui::Ui, height: f32, width: f32) {
-    ui.add_sized([width, height], egui::Label::new(""));
-}
-
-fn number_preview(kind: Kind, exact: &str) -> String {
-    if exact.len() > 19 {
-        match kind {
-            Kind::F32 => {
-                if let Ok(value) = exact.parse::<f32>() {
-                    return format!("{value:.7e}");
-                }
-            }
-            Kind::F64 => {
-                if let Ok(value) = exact.parse::<f64>() {
-                    return format!("{value:.10e}");
-                }
-            }
-            _ => {}
+            Err(error) => self.message = error.to_string(),
         }
-    }
-    exact.to_owned()
-}
-
-fn parse_hex_patch(input: &str) -> ce_core::Result<Vec<u8>> {
-    let digits: Vec<u8> = input
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    if digits.is_empty() || !digits.len().is_multiple_of(2) || digits.len() > MAX_PATCH_BYTES * 2 {
-        return Err(Error::Invalid(format!(
-            "请输入 1 至 {MAX_PATCH_BYTES} 个完整的十六进制字节"
-        )));
-    }
-    digits
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = char::from(pair[0]).to_digit(16);
-            let low = char::from(pair[1]).to_digit(16);
-            match high.zip(low) {
-                Some((high, low)) => Ok((high * 16 + low) as u8),
-                None => Err(Error::Invalid("字节只能包含 0–9 或 A–F".into())),
-            }
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{number_preview, parse_hex_patch};
-    use ce_core::Kind;
-
-    #[test]
-    fn patch_parser_rejects_partial_and_wildcard_bytes() {
-        assert_eq!(parse_hex_patch("A0 ff\t0102").unwrap(), [160, 255, 1, 2]);
-        for invalid in ["", "0", "0x10", "??", "１２"] {
-            assert!(parse_hex_patch(invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn compact_float_values_keep_the_exponent_visible() {
-        assert_eq!(
-            number_preview(Kind::F32, "-4246914700000000000000"),
-            "-4.2469147e21"
-        );
-        assert_eq!(
-            number_preview(Kind::F64, "0.0000000000000000000125"),
-            "1.2500000000e-20"
-        );
-        assert_eq!(
-            number_preview(Kind::U64, "18446744073709551615"),
-            "18446744073709551615"
-        );
     }
 }

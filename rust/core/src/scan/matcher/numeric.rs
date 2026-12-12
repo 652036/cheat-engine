@@ -137,6 +137,7 @@ fn float_matcher(query: &Query, ty: ValueType, first: Literal, second: Literal) 
     };
     Matcher::Float(FloatMatch {
         width,
+        big_endian: ty.kind().is_big_endian(),
         compare,
         mode: query.float_mode,
         step: decimal_step(&query.value),

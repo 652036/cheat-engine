@@ -1,13 +1,16 @@
-use std::{fmt::Write as _, path::Path};
+mod export;
+mod reference;
+
+use std::path::{Path, PathBuf};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::{
-    Error, Kind, Result, ValueType, save_bytes,
-    table::{MAX_CT_BYTES, escape_xml, read_xml_file},
+    Error, Kind, Result, ValueType,
+    table::{MAX_CT_BYTES, ignored_xml_markup, read_xml_file},
 };
 
-use super::StructureField;
+use super::{MAX_STRUCTURE_DEPTH, StructureField, StructureReference, StructureTarget};
 
 pub const MAX_STRUCTURE_FIELDS: usize = 256;
 pub const MAX_STRUCTURE_FIELD_BYTES: usize = 4096;
@@ -26,12 +29,19 @@ pub struct StructureLayout {
 pub struct StructureImport {
     pub layouts: Vec<StructureLayout>,
     pub warnings: Vec<String>,
+    /// Canonical path of a partial file import, retained when warnings are
+    /// dismissed. This includes every CT imported as a CSX layout set.
+    pub protected_source: Option<PathBuf>,
 }
 
 impl StructureLayout {
     /// Read reusable fields from modern CSX or the Structures element of a CT.
     pub fn load(path: &Path) -> Result<StructureImport> {
-        Self::parse(&read_xml_file(path)?)
+        let mut import = Self::parse(&read_xml_file(path)?)?;
+        if !import.warnings.is_empty() {
+            import.protected_source = Some(path.canonicalize()?);
+        }
+        Ok(import)
     }
 
     pub fn parse(xml: &str) -> Result<StructureImport> {
@@ -55,15 +65,11 @@ impl StructureLayout {
             return Err(invalid("结构布局根元素必须是 Structures 或 CheatTable"));
         };
         let mut importer = Importer::default();
-        if document.descendants().any(|node| node.is_pi()) {
-            importer.warn("已忽略 XML 处理指令".to_owned());
+        if let Some(warning) = ignored_xml_markup(&document) {
+            importer.warn(warning.to_owned());
         }
-        importer.attributes(structures, &["StructVersion"], "Structures");
-        if structures
-            .attribute("StructVersion")
-            .is_some_and(|version| version != "2")
-        {
-            importer.warn("结构布局版本与现代格式不同，按第 2 版的显式字段导入".to_owned());
+        if tag(root, "CheatTable") {
+            importer.warn("只导入 CT 中的结构布局，CSX 不含地址记录和其他表格数据".to_owned());
         }
         if tag(root, "CheatTable")
             && root
@@ -71,6 +77,29 @@ impl StructureLayout {
                 .any(|node| tag(node, "LuaScript") || tag(node, "AssemblerScript"))
         {
             importer.warn("已跳过地址表脚本".to_owned());
+        }
+        Self::import_layouts(structures, importer)
+    }
+
+    /// The CT parser has already checked document-wide comments and PIs.
+    pub(crate) fn parse_embedded(structures: Node<'_, '_>) -> Result<StructureImport> {
+        Self::import_layouts(structures, Importer::default())
+    }
+
+    fn import_layouts(structures: Node<'_, '_>, mut importer: Importer) -> Result<StructureImport> {
+        importer.attributes(structures, &["StructVersion"], "Structures");
+        if structures
+            .attribute("StructVersion")
+            .is_some_and(|version| version != "2")
+        {
+            importer.warn("结构布局版本与现代格式不同，按第 2 版的显式字段导入".to_owned());
+        }
+        // CSX stores field data in attributes, not in character data.
+        if structures
+            .descendants()
+            .any(|node| node.is_text() && node.text().is_some_and(|text| !text.trim().is_empty()))
+        {
+            importer.warn("已忽略结构布局中的文本".to_owned());
         }
         for (index, node) in structures.children().filter(Node::is_element).enumerate() {
             let context = format!("第 {} 个结构布局", index + 1);
@@ -81,9 +110,8 @@ impl StructureLayout {
             if importer.result.layouts.len() >= MAX_LAYOUTS {
                 return Err(invalid("结构布局数量超出上限"));
             }
-            match importer.layout(node, &context) {
+            match importer.layout(node, &context, 0) {
                 Ok(layout) => {
-                    importer.total_fields += layout.fields.len();
                     if importer.total_fields > MAX_TOTAL_FIELDS {
                         return Err(invalid("结构布局文件的字段总数超出上限"));
                     }
@@ -92,6 +120,7 @@ impl StructureLayout {
                 Err(error) => importer.warn(format!("{context}已跳过（{error}）")),
             }
         }
+        importer.check_targets();
         if importer.omitted > 0 {
             importer
                 .result
@@ -99,79 +128,6 @@ impl StructureLayout {
                 .push(format!("另有 {} 条导入提示已折叠", importer.omitted));
         }
         Ok(importer.result)
-    }
-
-    pub fn save(&self, path: &Path, overwrite: bool) -> Result<()> {
-        save_bytes(path, self.to_xml()?.as_bytes(), overwrite)
-    }
-
-    /// Export one layout in CE's standalone CSX format.
-    pub fn to_xml(&self) -> Result<String> {
-        if self.fields.len() > MAX_STRUCTURE_FIELDS {
-            return Err(invalid("结构字段数量超出上限"));
-        }
-        if self.name.len() > MAX_NAME_BYTES {
-            return Err(invalid("结构布局名称超出长度限制"));
-        }
-        let mut xml = String::from(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Structures>\n  <Structure Name=\"",
-        );
-        escape_xml(&mut xml, &self.name, true)?;
-        xml.push_str("\" DoNotSaveLocal=\"1\" AutoCreate=\"0\" AutoCreateStructsize=\"4096\" AutoDestroy=\"0\" AutoFill=\"0\" DefaultHex=\"0\" RLECompression=\"0\">\n    <Elements>\n");
-        for (index, field) in self.fields.iter().enumerate() {
-            let offset = i32::try_from(field.offset).map_err(|_| {
-                Error::Invalid(format!(
-                    "第 {} 个字段的偏移超出 CSX 有符号 32 位范围",
-                    index + 1
-                ))
-            })?;
-            if field.name.len() > MAX_NAME_BYTES
-                || field.value_type.width() > MAX_STRUCTURE_FIELD_BYTES
-            {
-                return Err(Error::Invalid(format!(
-                    "第 {} 个字段的名称或宽度超出限制",
-                    index + 1
-                )));
-            }
-            let (kind, signed) = match field.value_type.kind() {
-                Kind::U8 => ("Byte", false),
-                Kind::I8 => ("Byte", true),
-                Kind::U16 => ("2 Bytes", false),
-                Kind::I16 => ("2 Bytes", true),
-                Kind::U32 => ("4 Bytes", false),
-                Kind::I32 => ("4 Bytes", true),
-                Kind::U64 => ("8 Bytes", false),
-                Kind::I64 => ("8 Bytes", true),
-                Kind::F32 => ("Float", false),
-                Kind::F64 => ("Double", false),
-                Kind::Bytes => ("Array of byte", false),
-                Kind::Utf8 => ("String", false),
-                Kind::Utf16 => ("Unicode String", false),
-                Kind::Bits | Kind::Group => {
-                    return Err(Error::Invalid(format!(
-                        "第 {} 个字段的类型无法用 CSX 表示",
-                        index + 1
-                    )));
-                }
-            };
-            // CE has one display selector, so signed integer plus hex cannot be represented together.
-            if field.show_hex && signed {
-                return Err(Error::Invalid(format!(
-                    "第 {} 个字段同时使用有符号整数和十六进制，CSX 只支持一种显示方式",
-                    index + 1
-                )));
-            }
-            let display = match (field.show_hex, signed || field.value_type.kind().is_float()) {
-                (true, _) => "hexadecimal",
-                (_, true) => "signed integer",
-                _ => "unsigned integer",
-            };
-            write!(xml, "      <Element Offset=\"{offset}\" OffsetHex=\"{:08X}\" Vartype=\"{kind}\" Bytesize=\"{}\" DisplayMethod=\"{display}\" Description=\"", offset.cast_unsigned(), field.value_type.width()).unwrap();
-            escape_xml(&mut xml, &field.name, true)?;
-            xml.push_str("\"/>\n");
-        }
-        xml.push_str("    </Elements>\n  </Structure>\n</Structures>\n");
-        Ok(xml)
     }
 }
 
@@ -202,7 +158,12 @@ impl Importer {
         }
     }
 
-    fn layout(&mut self, node: Node<'_, '_>, context: &str) -> Result<StructureLayout> {
+    fn layout(
+        &mut self,
+        node: Node<'_, '_>,
+        context: &str,
+        depth: usize,
+    ) -> Result<StructureLayout> {
         let name = node.attribute("Name").unwrap_or_default();
         if name.len() > MAX_NAME_BYTES {
             return Err(invalid("结构布局名称超出长度限制"));
@@ -244,7 +205,7 @@ impl Importer {
                     self.warn(format!("{context}的标签不受支持，已跳过"));
                     continue;
                 }
-                if let Err(error) = self.field(element, &context, &mut fields) {
+                if let Err(error) = self.field(element, &context, &mut fields, depth) {
                     self.warn(format!("{context}已跳过（{error}）"));
                 }
             }
@@ -260,6 +221,7 @@ impl Importer {
         node: Node<'_, '_>,
         context: &str,
         fields: &mut Vec<StructureField>,
+        depth: usize,
     ) -> Result<()> {
         let offset: i32 = read_integer(node, "Offset")?;
         let bytes: usize = read_integer(node, "Bytesize")?;
@@ -291,8 +253,30 @@ impl Importer {
         let ty = node
             .attribute("Vartype")
             .ok_or_else(|| invalid("缺少 Vartype"))?;
-        let mut pointer_value = false;
+        let pointer = ty.eq_ignore_ascii_case("pointer");
+        let nested = pointer && node.attribute("Nested") == Some("1");
+        let custom = ty.eq_ignore_ascii_case("custom");
+        if !custom && (node.has_attribute("Customtype") || node.has_attribute("RustNumericFormat"))
+        {
+            return Err(invalid("自定义格式要求 Vartype 为 Custom"));
+        }
+        let mut custom_name = None;
         let (kind, units) = match ty.to_ascii_lowercase().as_str() {
+            "custom" => {
+                let (value_type, name) = ValueType::from_ce_custom(
+                    node.attribute("Customtype"),
+                    node.attribute("RustNumericFormat"),
+                    Some(bytes),
+                )?;
+                custom_name = name;
+                if value_type.kind() == Kind::UnboundCustom {
+                    let name = truncate_name(custom_name.as_deref().unwrap_or("未命名"));
+                    self.warn(format!(
+                        "{context}的自定义类型 {name} 缺少有效格式或宽度不符，请编辑字段重新绑定"
+                    ));
+                }
+                (value_type.kind(), bytes)
+            }
             "byte" => (if signed { Kind::I8 } else { Kind::U8 }, 1),
             "2 bytes" => (if signed { Kind::I16 } else { Kind::U16 }, 1),
             "4 bytes" => (if signed { Kind::I32 } else { Kind::U32 }, 1),
@@ -303,20 +287,19 @@ impl Importer {
             "string" => (Kind::Utf8, bytes),
             "unicode string" if bytes.is_multiple_of(2) => (Kind::Utf16, bytes / 2),
             "unicode string" => return Err(invalid("UTF-16 字段的 Bytesize 必须为偶数")),
-            "pointer" if node.attribute("Nested") == Some("1") => {
-                return Err(invalid("嵌套结构需要独立定义"));
-            }
-            "pointer" => {
-                pointer_value = true;
-                match bytes {
-                    4 => (Kind::U32, 1),
-                    8 => (Kind::U64, 1),
-                    _ => return Err(invalid("指针字段必须为 4 或 8 字节")),
-                }
-            }
+            "pointer" if nested => (Kind::Bytes, bytes),
+            "pointer" => match bytes {
+                4 => (if signed { Kind::I32 } else { Kind::U32 }, 1),
+                8 => (if signed { Kind::I64 } else { Kind::U64 }, 1),
+                _ => return Err(invalid("指针字段必须为 4 或 8 字节")),
+            },
             _ => return Err(invalid("不支持该 Vartype")),
         };
-        let value_type = ValueType::new(kind, units)?;
+        let value_type = if kind == Kind::UnboundCustom {
+            ValueType::unbound_custom(bytes)
+        } else {
+            ValueType::new(kind, units)?
+        };
         if value_type.width() != bytes {
             return Err(invalid("Bytesize 与字段类型标称宽度不一致"));
         }
@@ -331,28 +314,56 @@ impl Importer {
                 "OffsetHex",
                 "Description",
                 "Vartype",
+                "Customtype",
+                "RustNumericFormat",
                 "Bytesize",
                 "DisplayMethod",
                 "RLECount",
+                "Nested",
+                "ChildStruct",
+                "ChildStructStart",
+                "ExpandChangesAddress",
             ],
             context,
         );
-        if pointer_value {
-            self.warn(format!("{context}的指针仅按数值读取，已忽略其引用行为"));
-        }
-        if signed && !kind.is_numeric() {
+        if signed && !kind.is_numeric() && !custom && !nested {
             self.warn(format!(
                 "{context}的有符号整数显示方式不适用于此类型，已忽略"
             ));
         }
-        if node.children().any(|node| node.is_element()) {
-            self.warn(format!("{context}已忽略嵌套字段内容"));
+        if node
+            .children()
+            .any(|node| node.is_element() && !(pointer && tag(node, "Structure")))
+        {
+            self.warn(format!("{context}已忽略未知的嵌套字段内容"));
+        }
+        let reference = if pointer {
+            Some(self.read_reference(node, context, depth, count, nested && signed)?)
+        } else {
+            if [
+                "Nested",
+                "ChildStruct",
+                "ChildStructStart",
+                "ExpandChangesAddress",
+            ]
+            .iter()
+            .any(|&name| node.has_attribute(name))
+            {
+                self.warn(format!("{context}不是指针，已忽略结构引用属性"));
+            }
+            None
+        };
+        self.total_fields += count;
+        if self.total_fields > MAX_TOTAL_FIELDS {
+            return Err(invalid("结构布局文件的字段总数超出上限"));
         }
         fields.extend((0..count).map(|index| StructureField {
+            reference: reference.clone(),
+            custom_name: custom_name.clone(),
             name: name.to_owned(),
             offset: offset + (index * bytes) as i64,
             value_type,
-            show_hex: show_hex || pointer_value,
+            show_hex,
         }));
         Ok(())
     }

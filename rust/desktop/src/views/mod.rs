@@ -1,11 +1,12 @@
 mod analysis;
+pub(crate) mod custom;
 mod memory;
 mod pointers;
 #[cfg(test)]
 mod tests;
 mod watch;
 
-use ce_core::{Kind, ValueType};
+use ce_core::{Kind, LegacyEncoding, Snapshot, ValueType};
 use eframe::egui;
 
 use crate::{Studio, theme};
@@ -18,13 +19,52 @@ pub(crate) struct Views {
     analysis: analysis::AnalysisView,
 }
 
+/// Ordinary opens start a new address space, even when the file has the
+/// same size. A continuation requires the explicit “next snapshot” action or
+/// detaching a live publisher while keeping its last verified image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetChange {
+    Replace,
+    SameLayout,
+    AttachPointerResults,
+}
+
 impl Studio {
-    pub(crate) fn target_changed(&mut self) {
-        self.views.memory = memory::MemoryView::default();
-        self.views.pointers.target_changed();
-        self.views.analysis.target_changed();
-        self.views.table.target_changed();
+    pub(crate) fn classify_change(
+        &self,
+        image: &Snapshot,
+        from_file: bool,
+        preserve_scan: bool,
+    ) -> TargetChange {
+        if preserve_scan && self.snapshot().is_some_and(|old| old.same_layout(image)) {
+            TargetChange::SameLayout
+        } else if from_file
+            && self.snapshot().is_none()
+            && self.views.pointers.accepts_first_source(image)
+        {
+            TargetChange::AttachPointerResults
+        } else {
+            TargetChange::Replace
+        }
+    }
+
+    pub(crate) fn target_changed(&mut self, change: TargetChange) {
         self.jump_address = None;
+        self.extensions_target_changed();
+        self.debugger_target_changed();
+        self.views.analysis.target_changed();
+        if change == TargetChange::SameLayout {
+            self.views.memory.same_layout_changed();
+            self.views.table.same_layout_changed();
+        } else {
+            self.views.memory = memory::MemoryView::default();
+            self.views.table.target_changed();
+        }
+        if change == TargetChange::Replace {
+            self.views.pointers.target_changed();
+        } else {
+            self.views.pointers.same_layout_changed();
+        }
     }
 
     pub(crate) fn table_changed(&mut self) {
@@ -53,6 +93,9 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Utf16 => "UTF-16LE 文本",
         Kind::Bytes => "字节数组",
         Kind::Bits => "位字段",
+        Kind::CodePage(encoding) => encoding.label(),
+        Kind::Custom(_) => "自定义数值",
+        Kind::UnboundCustom => "自定义 · 待绑定",
         Kind::Group => "分组",
     }
 }
@@ -114,7 +157,14 @@ impl TypeInput {
             .width(122.0)
             .selected_text(kind_label(self.kind))
             .show_ui(ui, |ui| {
-                for kind in VALUE_KINDS.into_iter().chain(groups.then_some(Kind::Group)) {
+                if let Some(kind) = custom::options(ui, self.kind) {
+                    self.kind = kind;
+                }
+                for kind in VALUE_KINDS
+                    .into_iter()
+                    .chain(LegacyEncoding::ALL.map(Kind::CodePage))
+                    .chain(groups.then_some(Kind::Group))
+                {
                     if ui
                         .selectable_value(&mut self.kind, kind, kind_label(kind))
                         .changed()
@@ -126,13 +176,16 @@ impl TypeInput {
                 }
             });
         match self.kind {
+            Kind::Custom(_) => {
+                custom::editor(ui, &mut self.kind);
+            }
             Kind::Bits => {
                 ui.label("起始位");
                 ui.add(egui::DragValue::new(&mut self.bit_start).range(0..=7));
                 ui.label("位数");
                 ui.add(egui::DragValue::new(&mut self.len).range(1..=64));
             }
-            Kind::Utf8 | Kind::Utf16 | Kind::Bytes => {
+            Kind::Utf8 | Kind::Utf16 | Kind::CodePage(_) | Kind::Bytes => {
                 ui.label(if self.kind == Kind::Utf16 {
                     "代码单元"
                 } else {

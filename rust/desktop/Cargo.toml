@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 ce-core.workspace = true
 eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 rfd.workspace = true
 
 [dev-dependencies]

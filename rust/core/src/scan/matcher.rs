@@ -1,11 +1,13 @@
 use super::candidates::{HitBuilder, Hits, Indices};
-use super::{FloatMode, Mode, Progress, Query};
+use super::{Alignment, FloatMode, Grid, Mode, Progress, Query, RangeSpec};
+use crate::Snapshot;
 use crate::{Error, Kind, Number, Pattern, Result, ValueType, parse_address};
 
 mod numeric;
 pub(super) use numeric::MixedOperands;
 
 pub(super) enum Matcher {
+    Negated(Box<Self>),
     All,
     None,
     Bytes(Box<[u8]>),
@@ -61,12 +63,8 @@ impl Matcher {
         };
         let matcher = match query.mode {
             Mode::Unknown | Mode::Refresh => Self::All,
-            Mode::Exact if kind.is_int() => {
-                let value = int_value(ty, &query.value, query.hex)?;
-                Self::Bytes(value.to_le_bytes()[..ty.width()].into())
-            }
-            Mode::Exact if kind.is_float() && query.hex => {
-                Self::Bytes(ty.encode(&query.value, &[], true)?.into_boxed_slice())
+            Mode::Exact if kind.is_int() || kind.is_float() && query.hex => {
+                Self::Bytes(ty.encode(&query.value, &[], query.hex)?.into_boxed_slice())
             }
             Mode::Changed | Mode::Unchanged if !kind.is_float() => Self::Equality {
                 ty,
@@ -79,6 +77,79 @@ impl Matcher {
         Ok((ty, matcher))
     }
 
+    pub(super) fn inverted(self, inverse: bool) -> Self {
+        if !inverse {
+            return self;
+        }
+        match self {
+            Self::All => Self::None,
+            Self::None => Self::All,
+            Self::Negated(inner) => *inner,
+            matcher => Self::Negated(Box::new(matcher)),
+        }
+    }
+
+    fn parts(&self) -> (&Self, bool) {
+        match self {
+            Self::Negated(inner) => (inner, true),
+            _ => (self, false),
+        }
+    }
+
+    pub(super) fn group(&self) -> Option<&Pattern> {
+        match self {
+            Self::Pattern(pattern) if pattern.ty().kind() == Kind::Group => Some(pattern),
+            _ => None,
+        }
+    }
+
+    fn block_alignment(&self) -> Option<u64> {
+        if let Self::Pattern(pattern) = self {
+            pattern.block_alignment()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn adjusted_range(&self, range: &RangeSpec) -> Result<RangeSpec> {
+        let Some(block) = self.block_alignment() else {
+            return Ok(range.clone());
+        };
+        let mut range = range.clone();
+        range.alignment = match &range.alignment {
+            Alignment::Any => Alignment::Multiple(block),
+            Alignment::Multiple(step) if *step > 0 => {
+                let (mut a, mut b) = (*step, block);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                let combined = (step / a)
+                    .checked_mul(block)
+                    .ok_or_else(|| Error::Invalid("分组对齐与地址倍数的最小公倍数过大".into()))?;
+                Alignment::Multiple(combined)
+            }
+            Alignment::Suffix(_) if block == 1 => return Ok(range),
+            Alignment::Suffix(_) => {
+                return Err(Error::Invalid(
+                    "指定 BA 分组对齐时不能同时指定地址后缀".into(),
+                ));
+            }
+            Alignment::Multiple(_) => return Err(Error::Invalid("对齐倍数必须大于零".into())),
+        };
+        Ok(range)
+    }
+
+    pub(super) fn validate_previous_alignment(&self, grid: Grid, image: &Snapshot) -> Result<()> {
+        if let Some(block) = self.block_alignment()
+            && grid.count > 0
+            && (!(image.base() + grid.first as u64).is_multiple_of(block)
+                || (grid.count > 1 && !grid.stride.is_multiple_of(block)))
+        {
+            return Err(Error::Invalid("再次扫描的 BA 对齐与初次扫描不符".into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn keeps_all(&self) -> bool {
         matches!(self, Self::All)
     }
@@ -87,9 +158,18 @@ impl Matcher {
         matches!(self, Self::None)
     }
 
-    pub(super) fn byte_needle(&self) -> Option<u8> {
-        match self {
-            Self::Bytes(bytes) if bytes.len() == 1 => Some(bytes[0]),
+    pub(super) fn equality(&self) -> Option<(ValueType, bool)> {
+        let (matcher, inverse) = self.parts();
+        match matcher {
+            Self::Equality { ty, same } => Some((*ty, *same != inverse)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn byte_needle(&self) -> Option<(u8, bool)> {
+        let (matcher, inverse) = self.parts();
+        match matcher {
+            Self::Bytes(bytes) if bytes.len() == 1 => Some((bytes[0], inverse)),
             _ => None,
         }
     }
@@ -103,7 +183,8 @@ impl Matcher {
         baseline: &[u8],
         progress: &Progress,
     ) -> Result<Hits> {
-        let compared_width = match self {
+        let (matcher, inverse) = self.parts();
+        let compared_width = match matcher {
             Self::Bytes(bytes) => bytes.len(),
             Self::Pattern(pattern) => pattern.ty().width(),
             Self::Equality { ty, .. } => ty.width(),
@@ -115,9 +196,10 @@ impl Matcher {
             byte_offset,
             progress,
             check_interval: (1024 * 1024 / compared_width).clamp(1, 2048),
+            inverse,
         };
-        match self {
-            Self::All | Self::None => {
+        match matcher {
+            Self::Negated(_) | Self::All | Self::None => {
                 unreachable!("these modes do not inspect individual candidates")
             }
             Self::Bytes(needle) if needle.len() == 1 => {
@@ -156,6 +238,7 @@ pub(super) fn filter_byte_prefix(
     input: &[u8],
     capacity: usize,
     value: u8,
+    inverse: bool,
     progress: &Progress,
 ) -> Result<Hits> {
     const WORD_BYTES: usize = u64::BITS as usize;
@@ -165,10 +248,44 @@ pub(super) fn filter_byte_prefix(
         progress.check()?;
         let first_word = block_index * (BLOCK / WORD_BYTES);
         for (index, word) in block.chunks(WORD_BYTES).enumerate() {
-            let mask = word
-                .iter()
-                .rev()
-                .fold(0u64, |mask, &byte| (mask << 1) | u64::from(byte == value));
+            let mask = word.iter().rev().fold(0u64, |mask, &byte| {
+                (mask << 1) | u64::from((byte == value) != inverse)
+            });
+            collector.push_word(first_word + index, mask);
+        }
+        progress.advance(block.len());
+    }
+    Ok(collector.finish())
+}
+
+/// Compare equal-width byte lanes in word-sized batches. Unchanged blocks
+/// need one bulk comparison and no per-byte predicate or rank insertion.
+pub(super) fn filter_equal_prefix(
+    input: &[u8],
+    old: &[u8],
+    capacity: usize,
+    same: bool,
+    progress: &Progress,
+) -> Result<Hits> {
+    const BLOCK: usize = 2048;
+    const WORD: usize = u64::BITS as usize;
+    let mut collector = HitBuilder::new(capacity);
+    for (block_index, (block, baseline)) in input.chunks(BLOCK).zip(old.chunks(BLOCK)).enumerate() {
+        progress.check()?;
+        let first_word = block_index * (BLOCK / WORD);
+        for (index, (current, before)) in block.chunks(WORD).zip(baseline.chunks(WORD)).enumerate()
+        {
+            let mask = if current == before {
+                if same {
+                    u64::MAX >> (WORD - current.len())
+                } else {
+                    0
+                }
+            } else {
+                current.iter().zip(before).rev().fold(0u64, |mask, (a, b)| {
+                    (mask << 1) | u64::from((a == b) == same)
+                })
+            };
             collector.push_word(first_word + index, mask);
         }
         progress.advance(block.len());
@@ -182,6 +299,7 @@ struct TileFilter<'a, F> {
     byte_offset: F,
     progress: &'a Progress,
     check_interval: usize,
+    inverse: bool,
 }
 
 impl<F: Fn(usize) -> usize> TileFilter<'_, F> {
@@ -190,7 +308,7 @@ impl<F: Fn(usize) -> usize> TileFilter<'_, F> {
         let mut pending = 0;
         self.progress.check()?;
         self.indices.try_each(|index| {
-            if compare((self.byte_offset)(index)) {
+            if compare((self.byte_offset)(index)) != self.inverse {
                 collector.push(index);
             }
             pending += 1;
@@ -243,15 +361,22 @@ impl IntegerMatch {
     fn with_compare(ty: ValueType, compare: Compare<i128>) -> Result<Self> {
         // Decode each fixed-width type using its native signedness, with a wider
         // intermediate so all 64-bit integers and their deltas are exact.
-        let decode: fn(&[u8]) -> i128 = match ty.kind() {
-            Kind::U8 => |b| i128::from(b[0]),
-            Kind::U16 => |b| i128::from(u16::from_le_bytes([b[0], b[1]])),
-            Kind::U32 => |b| i128::from(u32::from_le_bytes(b[..4].try_into().unwrap())),
-            Kind::U64 => |b| i128::from(u64::from_le_bytes(b[..8].try_into().unwrap())),
-            Kind::I8 => |b| i128::from(i8::from_le_bytes([b[0]])),
-            Kind::I16 => |b| i128::from(i16::from_le_bytes([b[0], b[1]])),
-            Kind::I32 => |b| i128::from(i32::from_le_bytes(b[..4].try_into().unwrap())),
-            Kind::I64 => |b| i128::from(i64::from_le_bytes(b[..8].try_into().unwrap())),
+        let decode: fn(&[u8]) -> i128 = match (ty.kind().storage_kind(), ty.kind().is_big_endian())
+        {
+            (Kind::U8, _) => |b| i128::from(b[0]),
+            (Kind::I8, _) => |b| i128::from(i8::from_le_bytes([b[0]])),
+            (Kind::U16, false) => |b| i128::from(u16::from_le_bytes(b[..2].try_into().unwrap())),
+            (Kind::U16, true) => |b| i128::from(u16::from_be_bytes(b[..2].try_into().unwrap())),
+            (Kind::U32, false) => |b| i128::from(u32::from_le_bytes(b[..4].try_into().unwrap())),
+            (Kind::U32, true) => |b| i128::from(u32::from_be_bytes(b[..4].try_into().unwrap())),
+            (Kind::U64, false) => |b| i128::from(u64::from_le_bytes(b[..8].try_into().unwrap())),
+            (Kind::U64, true) => |b| i128::from(u64::from_be_bytes(b[..8].try_into().unwrap())),
+            (Kind::I16, false) => |b| i128::from(i16::from_le_bytes(b[..2].try_into().unwrap())),
+            (Kind::I16, true) => |b| i128::from(i16::from_be_bytes(b[..2].try_into().unwrap())),
+            (Kind::I32, false) => |b| i128::from(i32::from_le_bytes(b[..4].try_into().unwrap())),
+            (Kind::I32, true) => |b| i128::from(i32::from_be_bytes(b[..4].try_into().unwrap())),
+            (Kind::I64, false) => |b| i128::from(i64::from_le_bytes(b[..8].try_into().unwrap())),
+            (Kind::I64, true) => |b| i128::from(i64::from_be_bytes(b[..8].try_into().unwrap())),
             _ => return Err(Error::Invalid("需要整数类型".into())),
         };
         Ok(Self { decode, compare })
@@ -263,10 +388,7 @@ impl IntegerMatch {
             if query.hex {
                 parse_address(text).map(i128::from)
             } else {
-                text.trim()
-                    .parse::<u64>()
-                    .map(i128::from)
-                    .map_err(|_| Error::Invalid("整数变化量必须是非负的 64 位整数".into()))
+                ty.integer_delta(text)
             }
         })?;
         Self::with_compare(ty, compare)
@@ -414,6 +536,7 @@ fn parse_percent(input: &str) -> Result<i128> {
 
 pub(super) struct FloatMatch {
     width: usize,
+    big_endian: bool,
     compare: Compare<f64>,
     mode: FloatMode,
     step: f64,
@@ -431,6 +554,7 @@ impl FloatMatch {
         })?;
         Ok(Self {
             width: ty.width(),
+            big_endian: ty.kind().is_big_endian(),
             compare,
             mode: query.float_mode,
             step: decimal_step(&query.value),
@@ -438,10 +562,11 @@ impl FloatMatch {
     }
 
     fn decode(&self, bytes: &[u8]) -> f64 {
-        if self.width == 4 {
-            f64::from(f32::from_le_bytes(bytes[..4].try_into().unwrap()))
-        } else {
-            f64::from_le_bytes(bytes[..8].try_into().unwrap())
+        match (self.width, self.big_endian) {
+            (4, false) => f64::from(f32::from_le_bytes(bytes[..4].try_into().unwrap())),
+            (4, true) => f64::from(f32::from_be_bytes(bytes[..4].try_into().unwrap())),
+            (_, false) => f64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            (_, true) => f64::from_be_bytes(bytes[..8].try_into().unwrap()),
         }
     }
 

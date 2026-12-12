@@ -72,29 +72,39 @@ fn imports_embedded_layouts_as_data_and_reports_unsupported_fields() {
 </CheatTable>"#;
     let import = StructureLayout::parse(xml).unwrap();
     assert_eq!(import.layouts.len(), 2);
-    assert_eq!(import.layouts[0].fields.len(), 3);
+    assert_eq!(import.layouts[0].fields.len(), 5);
     assert_eq!(import.layouts[0].fields[0].value_type.kind(), Kind::Utf8);
     assert_eq!(import.layouts[0].fields[1].value_type.kind(), Kind::Bytes);
     assert_eq!(import.layouts[0].fields[2].value_type.kind(), Kind::U64);
-    assert!(import.layouts[0].fields[2].show_hex);
+    assert!(!import.layouts[0].fields[2].show_hex);
+    assert_eq!(
+        import.layouts[0].fields[2]
+            .reference
+            .as_ref()
+            .unwrap()
+            .name(),
+        Some("第一项")
+    );
+    assert!(
+        import.layouts[0].fields[3]
+            .reference
+            .as_ref()
+            .unwrap()
+            .nested
+    );
+    assert_eq!(
+        import.layouts[0].fields[4].value_type.kind(),
+        Kind::UnboundCustom
+    );
     assert_eq!(import.layouts[1].fields[0].offset, 12);
     let warnings = import.warnings.join("\n");
-    for expected in [
-        "脚本",
-        "自动生成",
-        "ChildStruct",
-        "指针",
-        "嵌套结构",
-        "Vartype",
-        "偶数",
-        "标称宽度",
-    ] {
+    for expected in ["脚本", "自动生成", "自定义类型", "偶数", "标称宽度"] {
         assert!(warnings.contains(expected), "{warnings}");
     }
     let exported = import.layouts[0].to_xml().unwrap();
     assert!(!exported.contains("LuaScript"));
-    assert!(!exported.contains("ChildStruct"));
-    assert!(!exported.contains("Vartype=\"Pointer\""));
+    assert!(exported.contains("ChildStruct"));
+    assert!(exported.contains("Vartype=\"Pointer\""));
 }
 
 #[test]
@@ -127,6 +137,8 @@ fn saves_safe_attributes_and_rejects_layouts_outside_the_csx_format() {
     let mut layout = StructureLayout {
         name: "示例 \"<&>\t\r\n字段".to_owned(),
         fields: vec![StructureField {
+            reference: None,
+            custom_name: None,
             name: "标签，与 \"特殊\" 字符\t\n".to_owned(),
             offset: -16,
             value_type: ValueType::new(Kind::U64, 1).unwrap(),

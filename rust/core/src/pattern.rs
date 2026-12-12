@@ -1,6 +1,9 @@
 use crate::value::{check_value_text_len, hex_nibble};
-use crate::{Error, Kind, MAX_VALUE_WIDTH, Result, ValueType};
+use crate::{Error, Kind, LegacyEncoding, MAX_VALUE_WIDTH, Result, ValueType};
 use std::sync::Arc;
+
+mod group;
+use group::{GroupLayout, parse_group};
 
 const MAX_GROUP_FIELDS: usize = 4096;
 
@@ -9,20 +12,36 @@ const MAX_GROUP_FIELDS: usize = 4096;
 pub struct Pattern {
     ty: ValueType,
     parts: Arc<[Part]>,
+    layout: Option<Arc<GroupLayout>>,
 }
 
 #[derive(Debug)]
 struct Part {
     offset: usize,
+    width: usize,
+    alignment: usize,
     matcher: Matcher,
 }
 
 #[derive(Debug)]
 enum Matcher {
     Exact(Vec<u8>),
+    FoldedCodePage {
+        width: usize,
+        encoding: LegacyEncoding,
+        lowercase: String,
+    },
+    IntRange(ValueType, i128, i128),
+    FloatRange(ValueType, f64, f64),
     Masked(Vec<MaskedByte>),
-    FoldedUtf8 { width: usize, lowercase: String },
-    FoldedUtf16 { width: usize, lowercase: String },
+    FoldedUtf8 {
+        width: usize,
+        lowercase: String,
+    },
+    FoldedUtf16 {
+        width: usize,
+        lowercase: String,
+    },
 }
 
 #[derive(Debug)]
@@ -42,7 +61,7 @@ impl Pattern {
             }
             Kind::Bits => Self::parse_bits(text, 0),
             Kind::Group => parse_group(text, case_sensitive),
-            Kind::Utf8 | Kind::Utf16 => {
+            Kind::Utf8 | Kind::Utf16 | Kind::CodePage(_) => {
                 let (ty, matcher) = parse_text(kind, text, case_sensitive)?;
                 Ok(Self::single(ty, Some(matcher)))
             }
@@ -89,6 +108,10 @@ impl Pattern {
         Ok(Self::single(ty, masked_matcher(bytes)))
     }
 
+    pub fn block_alignment(&self) -> Option<u64> {
+        self.layout.as_ref().and_then(|layout| layout.alignment)
+    }
+
     pub fn ty(&self) -> ValueType {
         self.ty
     }
@@ -97,6 +120,11 @@ impl Pattern {
         let Some(bytes) = bytes.get(..self.ty.width()) else {
             return false;
         };
+        if let Some(layout) = &self.layout
+            && let Some(aligned) = layout.unordered
+        {
+            return group::positions(&self.parts, bytes, aligned).is_some();
+        }
         self.parts
             .iter()
             .all(|part| part.matcher.matches(&bytes[part.offset..]))
@@ -104,21 +132,45 @@ impl Pattern {
 
     fn single(ty: ValueType, matcher: Option<Matcher>) -> Self {
         let parts: Arc<[Part]> = match matcher {
-            Some(matcher) => Arc::new([Part { offset: 0, matcher }]),
+            Some(matcher) => Arc::new([Part {
+                offset: 0,
+                width: ty.width(),
+                alignment: 1,
+                matcher,
+            }]),
             None => Arc::new([]),
         };
-        Self { ty, parts }
+        Self {
+            ty,
+            parts,
+            layout: None,
+        }
     }
 }
 
 impl Matcher {
     fn matches(&self, bytes: &[u8]) -> bool {
         match self {
+            Self::IntRange(ty, min, max) => {
+                matches!(ty.number(bytes),Ok(crate::Number::Int(n)) if (*min..=*max).contains(&n))
+            }
+            Self::FloatRange(ty, min, max) => {
+                matches!(ty.number(bytes),Ok(crate::Number::Float(n)) if (*min..=*max).contains(&n))
+            }
             Self::Exact(expected) => bytes[..expected.len()] == expected[..],
             Self::Masked(expected) => bytes
                 .iter()
                 .zip(expected)
                 .all(|(actual, expected)| actual & expected.mask == expected.value),
+            Self::FoldedCodePage {
+                width,
+                encoding,
+                lowercase,
+            } => encoding.decode(&bytes[..*width]).is_some_and(|text| {
+                text.chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(lowercase.chars())
+            }),
             Self::FoldedUtf8 { width, lowercase } => std::str::from_utf8(&bytes[..*width])
                 .is_ok_and(|text| {
                     text.chars()
@@ -148,6 +200,21 @@ impl Matcher {
 }
 
 fn parse_text(kind: Kind, text: &str, case_sensitive: bool) -> Result<(ValueType, Matcher)> {
+    if let Kind::CodePage(encoding) = kind {
+        let bytes = encoding.encode(text)?;
+        let width = bytes.len();
+        let ty = ValueType::new(kind, width)?;
+        let matcher = if case_sensitive {
+            Matcher::Exact(bytes)
+        } else {
+            Matcher::FoldedCodePage {
+                width,
+                encoding,
+                lowercase: text.chars().flat_map(char::to_lowercase).collect(),
+            }
+        };
+        return Ok((ty, matcher));
+    }
     let len = if kind == Kind::Utf8 {
         text.len()
     } else {
@@ -182,13 +249,23 @@ fn masked_matcher(bytes: Vec<MaskedByte>) -> Option<Matcher> {
 
 fn parse_aob(text: &str) -> Result<Vec<MaskedByte>> {
     let mut bytes = Vec::new();
-    for chunk in text.split_whitespace() {
+    for chunk in text
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .filter(|s| !s.is_empty())
+    {
+        let chunk = chunk
+            .strip_prefix("0x")
+            .or_else(|| chunk.strip_prefix("0X"))
+            .unwrap_or(chunk);
+        if chunk.is_empty() {
+            return Err(Error::Invalid("缺少十六进制字节".into()));
+        }
         let mut digits = chunk.as_bytes();
         while let [first, rest @ ..] = digits {
             if bytes.len() == MAX_VALUE_WIDTH {
                 return Err(Error::Invalid("字节模式不可超过 1 MiB".into()));
             }
-            if *first == b'*' || (*first == b'?' && rest.is_empty()) {
+            if *first == b'*' || (matches!(*first, b'?' | b'x' | b'X') && rest.is_empty()) {
                 bytes.push(MaskedByte { value: 0, mask: 0 });
                 digits = rest;
             } else {
@@ -211,117 +288,13 @@ fn parse_aob(text: &str) -> Result<Vec<MaskedByte>> {
 }
 
 fn masked_nibble(digit: u8) -> Result<(u8, u8)> {
-    if digit == b'?' {
+    if matches!(digit, b'?' | b'x' | b'X') {
         Ok((0, 0))
     } else {
         hex_nibble(digit)
             .map(|value| (value, 0x0F))
             .ok_or_else(|| Error::Invalid("字节模式含无效字符".into()))
     }
-}
-
-fn parse_group(mut text: &str, case_sensitive: bool) -> Result<Pattern> {
-    let mut width = 0;
-    let mut parts = Vec::new();
-    let mut field_count = 0;
-    while let Some((tag, value, quoted)) = next_group_field(&mut text)? {
-        if field_count == MAX_GROUP_FIELDS {
-            return Err(Error::Invalid(format!(
-                "分组模式最多包含 {MAX_GROUP_FIELDS} 个字段"
-            )));
-        }
-        field_count += 1;
-        let tag = tag.to_ascii_lowercase();
-        let (length, matcher) = match tag.as_str() {
-            "w" if !quoted => {
-                let length = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|length| *length > 0)
-                    .ok_or_else(|| Error::Invalid("分组模式的 w 字段需要正数长度".into()))?;
-                (length, None)
-            }
-            "s" | "su" => {
-                let kind = if tag == "s" { Kind::Utf8 } else { Kind::Utf16 };
-                let (ty, matcher) = parse_text(kind, value, case_sensitive)?;
-                (ty.width(), Some(matcher))
-            }
-            "1" | "2" | "4" | "8" | "f" | "d" if !quoted => {
-                let ty = group_number_type(&tag, value)?;
-                let matcher = if matches!(value, "" | "*" | "?" | "??") {
-                    None
-                } else {
-                    let magnitude = value.trim_start_matches(['+', '-']);
-                    let hex = magnitude.starts_with("0x")
-                        || magnitude.starts_with("0X")
-                        || magnitude.starts_with('$');
-                    Some(Matcher::Exact(ty.encode(value, &[], hex)?))
-                };
-                (ty.width(), matcher)
-            }
-            _ => return Err(Error::Invalid(format!("不支持的分组字段：{tag}"))),
-        };
-        if let Some(matcher) = matcher {
-            parts.push(Part {
-                offset: width,
-                matcher,
-            });
-        }
-        width = width
-            .checked_add(length)
-            .filter(|width| *width <= MAX_VALUE_WIDTH)
-            .ok_or_else(|| Error::Invalid("分组模式不可超过 1 MiB".into()))?;
-    }
-    let ty = ValueType::new(Kind::Group, width)?;
-    Ok(Pattern {
-        ty,
-        parts: parts.into(),
-    })
-}
-
-fn next_group_field<'a>(text: &mut &'a str) -> Result<Option<(&'a str, &'a str, bool)>> {
-    let remainder = text.trim_start();
-    if remainder.is_empty() {
-        return Ok(None);
-    }
-    let (tag, value) = remainder
-        .split_once(':')
-        .ok_or_else(|| Error::Invalid("分组字段需要使用 类型:值".into()))?;
-    if tag.is_empty() || tag.contains(char::is_whitespace) {
-        return Err(Error::Invalid("无效的分组字段类型".into()));
-    }
-    if let Some(quote @ ('\'' | '"')) = value.chars().next() {
-        let (value, remaining) = value[1..]
-            .split_once(quote)
-            .ok_or_else(|| Error::Invalid("分组文本字段缺少结束引号".into()))?;
-        if remaining.starts_with(|ch: char| !ch.is_whitespace()) {
-            return Err(Error::Invalid("分组字段之间需要空格".into()));
-        }
-        *text = remaining;
-        Ok(Some((tag, value, true)))
-    } else {
-        let end = value.find(char::is_whitespace).unwrap_or(value.len());
-        *text = &value[end..];
-        Ok(Some((tag, &value[..end], false)))
-    }
-}
-
-fn group_number_type(tag: &str, value: &str) -> Result<ValueType> {
-    let signed = value.starts_with('-');
-    let kind = match (tag, signed) {
-        ("1", false) => Kind::U8,
-        ("1", true) => Kind::I8,
-        ("2", false) => Kind::U16,
-        ("2", true) => Kind::I16,
-        ("4", false) => Kind::U32,
-        ("4", true) => Kind::I32,
-        ("8", false) => Kind::U64,
-        ("8", true) => Kind::I64,
-        ("f", _) => Kind::F32,
-        ("d", _) => Kind::F64,
-        _ => unreachable!("only called for grouped numeric types"),
-    };
-    ValueType::new(kind, 0)
 }
 
 #[cfg(test)]

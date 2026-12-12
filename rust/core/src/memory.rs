@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const MAX_SNAPSHOT_LEN: usize = 512 * 1024 * 1024;
@@ -112,6 +112,57 @@ fn checked_last(base: u64, len: usize) -> Result<u64> {
         .ok_or_else(|| Error::Invalid("快照地址超出 64 位范围".into()))
 }
 
+/// Compare filesystem destinations before publishing a file of another format.
+/// Resolve aliases of existing files and of the parent of a new file. Errors
+/// other than a missing last component are returned to the calling workflow.
+/// This is a preflight check, not a filesystem lock.
+pub fn same_destination(left: &Path, right: &Path) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    let left = destination_path(left)?;
+    let right = destination_path(right)?;
+    if left == right {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    if let (Some(a), Some(b)) = (left.to_str(), right.to_str())
+        && a.to_lowercase() == b.to_lowercase()
+    {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = |path: &Path| match fs::metadata(path) {
+            Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        };
+        if let Some(identity) = metadata(&left)? {
+            return Ok(Some(identity) == metadata(&right)?);
+        }
+    }
+    Ok(false)
+}
+
+fn destination_path(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(resolved) => Ok(resolved),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let file = path
+                .file_name()
+                .ok_or_else(|| Error::Invalid("输出路径缺少文件名".into()))?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(parent.canonicalize()?.join(file))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// 先写入同一目录的临时文件，再原子发布。默认情况下拒绝覆盖已有路径。
 pub fn save_bytes(path: &Path, data: &[u8], overwrite: bool) -> Result<()> {
     save_with(path, overwrite, |file| {
@@ -143,6 +194,17 @@ pub(crate) fn save_with(
     overwrite: bool,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
+    save_with_check(path, overwrite, write, || Ok(()))
+}
+
+/// Complete all potentially slow writes and synchronization before allowing
+/// the caller to cancel publication of the temporary file.
+pub(crate) fn save_with_check(
+    path: &Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -150,6 +212,7 @@ pub(crate) fn save_with(
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     write(temporary.as_file_mut())?;
     temporary.as_file().sync_all()?;
+    before_publish()?;
     if overwrite {
         temporary.persist(path).map_err(|error| error.error)?;
     } else {
@@ -270,6 +333,17 @@ impl Editor {
         Ok(true)
     }
 
+    /// 查看下一次撤销或重做将写入的字节，供调用方在改变快照及移动
+    /// 历史游标前校验整批修改。返回的补丁属于编辑器，不产生额外拷贝。
+    pub fn history_patches(&self, redo: bool) -> Option<&[Patch]> {
+        let change = if redo {
+            self.redo.last()
+        } else {
+            self.undo.back()
+        };
+        change.map(|change| change.patches.as_slice())
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(mut change) = self.undo.pop_back() else {
             return false;
@@ -331,7 +405,7 @@ mod tests {
         let image = Snapshot::new(u64::MAX - 1, vec![7, 8]).unwrap();
         assert_eq!(image.last(), u64::MAX);
         assert_eq!(image.read(u64::MAX, 1).unwrap(), [8]);
-        assert_eq!(image.read(u64::MAX, 0).unwrap(), []);
+        assert!(image.read(u64::MAX, 0).unwrap().is_empty());
         assert!(image.read(u64::MAX, 2).is_err());
         assert!(image.read(u64::MAX - 2, 0).is_err());
         assert!(image.read(u64::MAX - 1, usize::MAX).is_err());

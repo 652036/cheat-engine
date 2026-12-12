@@ -1,5 +1,8 @@
 pub mod analysis;
+pub mod debugger;
 pub mod demo;
+pub mod extensions;
+pub mod imports;
 pub mod live;
 pub mod memory;
 pub mod pattern;

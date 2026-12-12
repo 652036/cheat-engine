@@ -94,8 +94,13 @@ fn supports_32_bit_negative_steps_without_wrapping_addresses() {
     assert!(table.resolve(1, &image, 2, &ModuleMap::new()).is_err());
     assert!(table.to_xml().unwrap().contains("<Offset>-4</Offset>"));
     assert!(Address::parse("FFFFFFFFFFFFFFFFF").is_err());
-    assert!(Address::parse("[mod.exe+8]").is_err());
-    assert!(Address::parse("\"mod.exe\"+1+2").is_err());
+    assert_eq!(Address::parse("[mod.exe+8]").unwrap().offsets, [0]);
+    assert!(Address::parse("[mod.exe+8").is_err());
+    assert_eq!(
+        Address::parse("\"mod.exe\"+1+2").unwrap().base_expression(),
+        "\"mod.exe\"+3"
+    );
+    assert!(Address::parse("\"mod.exe\"+1+").is_err());
     let offset = Address::parse("-8000000000000000").unwrap();
     assert_eq!(offset.base, AddressBase::Parent(i64::MIN));
     assert!(
@@ -186,12 +191,12 @@ fn drops_script_and_activation_fields_and_reports_losses() {
     assert_eq!(import.table.entries.len(), 2);
     assert_eq!(import.table.entries[0].id, 3);
     assert_eq!(import.table.entries[1].id, 0);
+    assert_eq!(import.table.entries[0].metadata.color, Some(0xff00ff));
     let warnings = import.warnings.join("\n");
     for expected in [
         "LuaScript",
         "子条目",
         "LastState",
-        "Color",
         "UserdefinedSymbols",
         "XML 处理指令",
         "重复",

@@ -53,6 +53,17 @@ pub fn demo(args: &DemoArgs, json: bool) -> Result<()> {
     };
     let mut host = LiveHost::create(path, image.clone(), Demo::writable_ranges())
         .with_context(|| format!("发布练习端点 {}", path.display()))?;
+    let served = serve_demo(&mut host, path, args, json);
+    retry_lock(|| host.retire()).context("结束练习时无法撤销缓冲区的可写范围")?;
+    served
+}
+
+fn serve_demo(
+    host: &mut LiveHost,
+    path: &std::path::Path,
+    args: &DemoArgs,
+    json: bool,
+) -> Result<()> {
     let mut info = state_json(host.state());
     info["path"] = json!(path.display().to_string());
     let damage = args.damage_after_ms.map(Duration::from_millis);
@@ -144,19 +155,19 @@ pub fn live(command: &LiveCommand) -> Result<Output> {
             out,
             overwrite,
         } => {
-            let client = retry_lock(|| LiveClient::connect(endpoint))
+            let (client, state) = LiveClient::connect_snapshot(endpoint)
                 .with_context(|| format!("连接实时端点 {}", endpoint.display()))?;
-            let state = retry_lock(|| client.read())?;
             let mut info = state_json(&state);
-            info["can_submit"] = json!(client.can_submit());
+            let writable = client.can_submit() && !state.writable.is_empty();
+            info["can_submit"] = json!(writable);
             let mut plain = format!(
                 "缓冲区版本 {} · 基址 {} · {} 字节\n",
                 state.generation,
                 hex_address(state.snapshot.base()),
                 state.snapshot.len()
             );
-            if !client.can_submit() {
-                writeln!(plain, "当前连接具有读取权限。")?;
+            if !writable {
+                writeln!(plain, "当前缓冲区为只读。")?;
             }
             for range in &state.writable {
                 writeln!(
@@ -193,6 +204,10 @@ pub fn live(command: &LiveCommand) -> Result<Output> {
                 info["type"] = json!(ty.kind().to_string());
             }
             if let Some(path) = out {
+                ensure!(
+                    !ce_core::same_destination(path, endpoint)?,
+                    "不能将快照写入协作缓冲区文件"
+                );
                 state
                     .snapshot
                     .save(path, *overwrite)
@@ -214,9 +229,8 @@ pub fn live(command: &LiveCommand) -> Result<Output> {
             generation,
             wait_ms,
         } => {
-            let client = retry_lock(|| LiveClient::connect(endpoint))
+            let (client, state) = LiveClient::connect_snapshot(endpoint)
                 .with_context(|| format!("连接实时端点 {}", endpoint.display()))?;
-            let state = retry_lock(|| client.read())?;
             let expected = generation.unwrap_or(state.generation);
             ensure!(
                 expected == state.generation,

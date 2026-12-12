@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "id": "samples.q16",
+  "name": "Q16.16 定点解码",
+  "version": "1.0.0",
+  "description": "读取开头最多 16 个小端有符号 16.16 定点数，显示小数并可跳回原字节。",
+  "access": "inspect",
+  "source": "-- 把连续的有符号 32 位小端整数按 16.16 定点数解码。\nlocal base = snapshotBase()\nfor i = 0, math.min(snapshotSize() // 4, 16) - 1 do\n    local address = base + 4 * i\n    local fixed = readInteger(address, true) / 65536\n    emit(\"Q16.16 #\" .. i, string.format(\"%.5f\", fixed), address)\nend\n"
+}

@@ -1,4 +1,6 @@
-use std::{collections::BTreeSet, io::Read as _, path::Path};
+mod document;
+mod metadata;
+use std::{borrow::Cow, collections::BTreeSet, io::Read as _, path::Path};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -20,10 +22,18 @@ const ENTRY_FIELDS: &[&str] = &[
     "GroupHeader",
     "ShowAsHex",
     "ShowAsSigned",
+    "Options",
+    "Color",
+    "DropDownList",
+    "DropDownListLink",
+    "Hotkeys",
     "VariableType",
+    "CustomType",
+    "RustNumericFormat",
     "Length",
     "Unicode",
     "CodePage",
+    "CodePageName",
     "ZeroTerminate",
     "ByteLength",
     "BitStart",
@@ -36,6 +46,27 @@ const ENTRY_FIELDS: &[&str] = &[
 
 pub(super) fn load(path: &Path) -> Result<TableImport> {
     parse(&read_xml_file(path)?)
+}
+
+/// Scan the whole document, including siblings of the root. roxmltree does
+/// not expose the XML declaration as a processing instruction.
+pub(crate) fn ignored_xml_markup(document: &Document<'_>) -> Option<&'static str> {
+    let mut comments = false;
+    let mut instructions = false;
+    for node in document.descendants() {
+        comments |= node.is_comment();
+        instructions |= node.is_pi();
+        if comments && instructions {
+            return Some("已忽略 XML 注释和 XML 处理指令");
+        }
+    }
+    if comments {
+        Some("已忽略 XML 注释")
+    } else if instructions {
+        Some("已忽略 XML 处理指令")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn read_xml_file(path: &Path) -> Result<String> {
@@ -103,23 +134,20 @@ pub(super) fn parse(text: &str) -> Result<TableImport> {
     }
     let mut parser = EntryParser::new();
     let mut count = 0;
-    let mut instruction_count = 0;
+    if let Some(warning) = ignored_xml_markup(&document) {
+        parser.warn(warning.to_owned());
+    }
     for node in document.descendants() {
-        if node.is_pi() {
-            instruction_count += 1;
-        }
         if is_tag(node, "CheatEntry") {
             count += 1;
             if count > MAX_TABLE_ENTRIES {
                 return Err(invalid("地址表条目数超出上限"));
             }
-            if let Ok(Some(id)) = field_text(node, "ID").map(|id| id.and_then(parse_id)) {
+            if let Ok(Some(id)) = field_text(node, "ID").map(|id| id.as_deref().and_then(parse_id))
+            {
                 parser.reserved.insert(id);
             }
         }
-    }
-    if instruction_count > 0 {
-        parser.warn(format!("忽略 {instruction_count} 条 XML 处理指令"));
     }
     match root.attribute("CheatEngineTableVersion") {
         Some(version) => match version.parse::<u32>() {
@@ -133,10 +161,15 @@ pub(super) fn parse(text: &str) -> Result<TableImport> {
     }
     parser.warn_attributes(root, &["CheatEngineTableVersion"], "地址表");
     for child in root.children().filter(Node::is_element) {
-        if is_tag(child, "CheatEntries") {
-            continue;
-        }
-        if is_tag(child, "UserdefinedSymbols") && !has_content(child) {
+        if [
+            "CheatEntries",
+            "UserdefinedSymbols",
+            "Comments",
+            "Structures",
+        ]
+        .iter()
+        .any(|name| is_tag(child, name))
+        {
             continue;
         }
         let tag = child.tag_name().name();
@@ -150,13 +183,18 @@ pub(super) fn parse(text: &str) -> Result<TableImport> {
         Some(node) => parser.entries(node, 1)?,
         None => Vec::new(),
     };
+    let mut table = Table {
+        entries,
+        ..Table::default()
+    };
+    parser.document_metadata(root, &mut table)?;
     if parser.suppressed > 0 {
         parser
             .warnings
             .push(format!("另有 {} 条导入提示已折叠", parser.suppressed));
     }
     Ok(TableImport {
-        table: Table { entries },
+        table,
         warnings: parser.warnings,
     })
 }
@@ -260,7 +298,8 @@ impl EntryParser {
 
     fn record(&mut self, node: Node<'_, '_>, line: usize) -> Result<TableEntry> {
         let context = format!("第 {line} 行条目");
-        let variable_type = field_text(node, "VariableType")?.map(str::trim);
+        let variable_type = field_text(node, "VariableType")?;
+        let variable_type = variable_type.as_deref().map(str::trim);
         if variable_type.is_some_and(|ty| ty.eq_ignore_ascii_case("Auto Assembler Script"))
             || node.children().filter(Node::is_element).any(|child| {
                 matches!(
@@ -279,7 +318,7 @@ impl EntryParser {
             .trim()
             .strip_prefix('"')
             .and_then(|text| text.strip_suffix('"'))
-            .unwrap_or(description);
+            .unwrap_or(&description);
         if description.len() > MAX_DESCRIPTION_BYTES {
             return Err(invalid("描述文字超出长度限制"));
         }
@@ -289,7 +328,7 @@ impl EntryParser {
         let signed = flag(node, "ShowAsSigned")?.unwrap_or(false);
         let mut address = field_text(node, "Address")?
             .map(|text| {
-                let mut address = Address::parse(text)?;
+                let mut address = Address::parse(&text)?;
                 if text != "0" && address.base == AddressBase::ZeroPlaceholder {
                     address.base = AddressBase::Absolute(0);
                 }
@@ -300,7 +339,17 @@ impl EntryParser {
             let address = address
                 .as_mut()
                 .ok_or_else(|| invalid("指针链缺少基础地址"))?;
-            address.offsets = self.offsets(offsets, &context)?;
+            address.offsets.extend(self.offsets(offsets, &context)?);
+            if address.offsets.len() > MAX_POINTER_OFFSETS {
+                return Err(invalid("指针链超出长度限制"));
+            }
+        }
+        let mut custom_name = None;
+        let custom = variable_type.is_some_and(|name| name.eq_ignore_ascii_case("Custom"));
+        if (!custom || group)
+            && (field(node, "RustNumericFormat")?.is_some() || field(node, "CustomType")?.is_some())
+        {
+            return Err(invalid("自定义数值声明要求 VariableType 为 Custom"));
         }
         let value_type = if group {
             if variable_type.is_some() {
@@ -313,7 +362,23 @@ impl EntryParser {
             }
             let variable_type =
                 variable_type.ok_or_else(|| invalid("数值条目缺少 VariableType"))?;
-            Some(self.value_type(node, variable_type, signed, &context)?)
+            if custom {
+                let (ty, name) = ValueType::from_ce_custom(
+                    field_text(node, "CustomType")?.as_deref(),
+                    field_text(node, "RustNumericFormat")?.as_deref(),
+                    None,
+                )?;
+                if ty.kind() == Kind::UnboundCustom {
+                    let label = name.as_deref().unwrap_or("未命名");
+                    self.warn(format!(
+                        "{context}的自定义类型 {label} 缺少有效数值格式，请绑定后再读写"
+                    ));
+                }
+                custom_name = name;
+                Some(ty)
+            } else {
+                Some(Self::value_type(node, variable_type, signed)?)
+            }
         };
         if node.children().any(has_text) {
             self.warn(format!("{context}含有未放入字段的文本，已忽略"));
@@ -328,11 +393,28 @@ impl EntryParser {
                     tag
                 };
                 self.warn(format!("{context}忽略字段 {field}"));
-            } else if !matches!(tag, "Offsets" | "CheatEntries") {
+            } else if !matches!(
+                tag,
+                "Offsets" | "CheatEntries" | "Options" | "Hotkeys" | "DropDownList"
+            ) {
                 self.warn_attributes(child, &[], &format!("{context}的 {tag} "));
             }
         }
-        let id = self.id(field_text(node, "ID")?, &context);
+        let mut metadata = self.metadata(node, &context)?;
+        metadata.custom_name = custom_name;
+        if variable_type.is_some_and(|name| {
+            name.eq_ignore_ascii_case("String") || name.eq_ignore_ascii_case("Unicode String")
+        }) && value_type.is_some_and(|ty| ty.kind() == Kind::Bytes)
+        {
+            metadata.unresolved_code_page = true;
+            self.warn(format!(
+                "{context}使用未指定的系统代码页，请选择编码后再读写"
+            ));
+        }
+        if metadata.unresolved_code_page || value_type.is_some_and(|ty| ty.kind().is_text()) {
+            metadata.zero_terminate = flag(node, "ZeroTerminate")?.unwrap_or(true);
+        }
+        let id = self.id(field_text(node, "ID")?.as_deref(), &context);
         Ok(TableEntry {
             id,
             description: description.to_owned(),
@@ -340,6 +422,7 @@ impl EntryParser {
             value_type,
             show_hex,
             show_binary,
+            metadata,
             children: Vec::new(),
         })
     }
@@ -377,7 +460,8 @@ impl EntryParser {
                 return Err(invalid("指针链超出长度限制"));
             }
             self.warn_attributes(child, &[], &format!("{context}的 Offset "));
-            let text = scalar_text(child)?.trim();
+            let text = scalar_text(child)?;
+            let text = text.trim();
             let offset = if text.starts_with(['+', '-']) {
                 i32::try_from(parse_address_offset(text)?)
                     .map_err(|_| invalid("指针偏移超出有符号 32 位范围"))?
@@ -393,13 +477,7 @@ impl EntryParser {
         Ok(offsets)
     }
 
-    fn value_type(
-        &mut self,
-        node: Node<'_, '_>,
-        name: &str,
-        signed: bool,
-        context: &str,
-    ) -> Result<ValueType> {
+    fn value_type(node: Node<'_, '_>, name: &str, signed: bool) -> Result<ValueType> {
         let ty = match name.to_ascii_lowercase().as_str() {
             "byte" => ValueType::new(if signed { Kind::I8 } else { Kind::U8 }, 1),
             "2 bytes" => ValueType::new(if signed { Kind::I16 } else { Kind::U16 }, 1),
@@ -416,15 +494,15 @@ impl EntryParser {
             "string" | "unicode string" => {
                 let unicode =
                     flag(node, "Unicode")?.unwrap_or(name.eq_ignore_ascii_case("Unicode String"));
-                if flag(node, "CodePage")?.unwrap_or(false) && !unicode {
-                    return Err(invalid("系统代码页字符串不在支持范围内"));
-                }
-                if flag(node, "ZeroTerminate")? == Some(false) {
-                    self.warn(format!(
-                        "{context}忽略 ZeroTerminate=0，字符串按固定宽度及首个零值终止读取"
-                    ));
-                }
-                let kind = if unicode { Kind::Utf16 } else { Kind::Utf8 };
+                let kind = if unicode {
+                    Kind::Utf16
+                } else if flag(node, "CodePage")?.unwrap_or(false) {
+                    field_text(node, "CodePageName")?
+                        .and_then(|name| name.trim().parse().ok())
+                        .map_or(Kind::Bytes, Kind::CodePage)
+                } else {
+                    Kind::Utf8
+                };
                 ValueType::new(kind, integer(node, "Length")?)
             }
             _ => return Err(invalid("不支持该 VariableType")),
@@ -448,13 +526,6 @@ fn has_text(node: Node<'_, '_>) -> bool {
     node.is_text() && node.text().is_some_and(|text| !text.trim().is_empty())
 }
 
-fn has_content(node: Node<'_, '_>) -> bool {
-    node.attributes().len() != 0
-        || node.children().any(|child| {
-            child.is_element() || child.text().is_some_and(|text| !text.trim().is_empty())
-        })
-}
-
 fn field<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Option<Node<'a, 'input>>> {
     let mut fields = node.children().filter(|&child| is_tag(child, name));
     let result = fields.next();
@@ -464,27 +535,31 @@ fn field<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Option<Node<'
     Ok(result)
 }
 
-fn field_text<'a>(node: Node<'a, '_>, name: &str) -> Result<Option<&'a str>> {
+fn field_text<'a>(node: Node<'a, '_>, name: &str) -> Result<Option<Cow<'a, str>>> {
     field(node, name)?.map(scalar_text).transpose()
 }
 
-fn scalar_text<'a>(node: Node<'a, '_>) -> Result<&'a str> {
-    let mut text = node.children().filter(|child| child.is_text());
-    let first = text
-        .next()
-        .and_then(|child| child.text())
-        .unwrap_or_default();
-    if node
-        .children()
-        .any(|child| child.is_element() || child.is_pi())
-        || text.next().is_some()
-    {
-        return Err(Error::Invalid(format!(
-            "{} 含有不支持的嵌套标记",
-            node.tag_name().name()
-        )));
+fn scalar_text<'a>(node: Node<'a, '_>) -> Result<Cow<'a, str>> {
+    // Comments and processing instructions can split the scalar into several
+    // text nodes. Keep only the actual field text, never the markup payload.
+    let mut text = Cow::Borrowed("");
+    for child in node.children() {
+        if child.is_element() {
+            return Err(Error::Invalid(format!(
+                "{} 含有不支持的嵌套标记",
+                node.tag_name().name()
+            )));
+        }
+        if child.is_text() {
+            let part = child.text().unwrap_or_default();
+            if text.is_empty() {
+                text = Cow::Borrowed(part);
+            } else {
+                text.to_mut().push_str(part);
+            }
+        }
     }
-    Ok(first)
+    Ok(text)
 }
 
 fn flag(node: Node<'_, '_>, name: &str) -> Result<Option<bool>> {
@@ -516,6 +591,7 @@ pub(super) fn write(table: &Table) -> Result<String> {
         ids: BTreeSet::new(),
     };
     writer.entries(&table.entries, 1, 1)?;
+    writer.document_metadata(table)?;
     writer.close(0, "CheatTable");
     writer.check_limits()?;
     Ok(writer.text)
@@ -563,6 +639,7 @@ impl XmlWriter {
         let indent = indent + 1;
         self.field(indent, "ID", &entry.id.to_string())?;
         self.field(indent, "Description", &format!("\"{}\"", entry.description))?;
+        self.metadata(&entry.metadata, indent)?;
         if entry.show_hex {
             self.field(indent, "ShowAsHex", "1")?;
         }
@@ -573,7 +650,22 @@ impl XmlWriter {
             if ty.width() > MAX_TABLE_CELL_BYTES {
                 return Err(invalid("单个地址表数值超出 64 KiB 上限"));
             }
-            self.value_type(ty, indent)?;
+            if entry.metadata.unresolved_code_page {
+                if ty.kind() != Kind::Bytes {
+                    return Err(invalid("未指定的代码页字符串需要保留原始字节宽度"));
+                }
+                self.field(indent, "VariableType", "String")?;
+                self.field(indent, "Length", &ty.len().to_string())?;
+                self.field(indent, "Unicode", "0")?;
+                self.field(indent, "CodePage", "1")?;
+                self.field(
+                    indent,
+                    "ZeroTerminate",
+                    bool_text(entry.metadata.zero_terminate),
+                )?;
+            } else {
+                self.value_type(ty, indent, &entry.metadata)?;
+            }
             if ty.kind() == Kind::Bits || entry.show_binary {
                 self.field(indent, "ShowAsBinary", bool_text(entry.show_binary))?;
             }
@@ -589,7 +681,12 @@ impl XmlWriter {
         self.check_limits()
     }
 
-    fn value_type(&mut self, ty: ValueType, indent: usize) -> Result<()> {
+    fn value_type(
+        &mut self,
+        ty: ValueType,
+        indent: usize,
+        metadata: &super::RecordMeta,
+    ) -> Result<()> {
         let kind = ty.kind();
         let name = match kind {
             Kind::U8 | Kind::I8 => "Byte",
@@ -598,22 +695,33 @@ impl XmlWriter {
             Kind::U64 | Kind::I64 => "8 Bytes",
             Kind::F32 => "Float",
             Kind::F64 => "Double",
-            Kind::Utf8 | Kind::Utf16 => "String",
+            Kind::Utf8 | Kind::Utf16 | Kind::CodePage(_) => "String",
             Kind::Bytes => "Array of byte",
             Kind::Bits => "Binary",
+            Kind::Custom(_) | Kind::UnboundCustom => "Custom",
             Kind::Group => return Err(invalid("分组条目应使用空数值类型")),
         };
         self.field(indent, "VariableType", name)?;
-        if kind.is_int() {
+        if let Some(label) = ty.ce_custom_name(metadata.custom_name.as_deref())? {
+            self.field(indent, "CustomType", &label)?;
+        }
+        if let Kind::Custom(format) = kind {
+            self.field(indent, "RustNumericFormat", &format.to_string())?;
+        } else if kind.is_int() {
             let signed = matches!(kind, Kind::I8 | Kind::I16 | Kind::I32 | Kind::I64);
             self.field(indent, "ShowAsSigned", bool_text(signed))?;
         }
         match kind {
-            Kind::Utf8 | Kind::Utf16 => {
+            Kind::Utf8 | Kind::Utf16 | Kind::CodePage(_) => {
                 self.field(indent, "Length", &ty.len().to_string())?;
                 self.field(indent, "Unicode", bool_text(kind == Kind::Utf16))?;
-                self.field(indent, "CodePage", "0")?;
-                self.field(indent, "ZeroTerminate", "1")?;
+                if let Kind::CodePage(encoding) = kind {
+                    self.field(indent, "CodePage", "1")?;
+                    self.field(indent, "CodePageName", encoding.name())?;
+                } else {
+                    self.field(indent, "CodePage", "0")?;
+                }
+                self.field(indent, "ZeroTerminate", bool_text(metadata.zero_terminate))?;
             }
             Kind::Bytes => self.field(indent, "ByteLength", &ty.len().to_string())?,
             Kind::Bits => {

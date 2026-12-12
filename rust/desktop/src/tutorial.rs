@@ -1,9 +1,9 @@
 use crate::{
     Confirmation, Studio, Tab, egui,
-    theme::{ACCENT, AMBER, DEEP, SOFT, heading, mono, muted, primary, quiet},
+    theme::{ACCENT, AMBER, SOFT, heading, mono, muted, primary, quiet},
 };
 use ce_core::{Demo, Kind, Mode, Patch, Snapshot, ValueType};
-use egui::{Align, Color32, ComboBox, Frame, Layout, Sense, Stroke, Ui, Vec2};
+use egui::{Align, ComboBox, Frame, Layout, Ui};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Exercise {
@@ -103,23 +103,25 @@ impl Studio {
             self.tab = Tab::Scan;
             return;
         }
-        if self.snapshot_dirty() || self.live.as_ref().is_some_and(crate::LiveSession::pending) {
-            self.confirmation = Some(Confirmation::StartTutorial);
-        } else {
-            self.start_tutorial();
-        }
+        self.request_change(Confirmation::StartTutorial);
     }
 
     pub(super) fn start_tutorial(&mut self) {
         match Demo::new() {
             Ok(demo) => {
+                if self.snapshot().is_none() {
+                    self.scanner.clear();
+                }
                 self.replace_target(demo.initial().clone(), None, false);
                 self.tutorial = Some(Tutorial {
                     demo,
                     exercise: Exercise::default(),
                 });
                 self.tab = Tab::Scan;
-                self.scanner.tutorial_setup(Kind::U32, Mode::Exact, "100");
+                if let Err(error) = self.scanner.tutorial_setup(Kind::U32, Mode::Exact, "100") {
+                    self.error(error);
+                    return;
+                }
                 self.notice("已载入教程快照，扫描数值 100 开始");
             }
             Err(error) => self.error(format!("无法加载教程 · {error}")),
@@ -169,41 +171,34 @@ impl Studio {
         let mut mutate = false;
         let mut reset = false;
         let mut pointer = false;
-        let width = ui.available_width();
+        let mut examples = false;
         Frame::new()
             .fill(SOFT)
-            .corner_radius(11)
-            .inner_margin(egui::Margin::symmetric(14, 10))
+            .inner_margin(egui::Margin::symmetric(7, 3))
             .show(ui, |ui| {
-                ui.set_width(width - 28.0);
                 ui.horizontal(|ui| {
-                    tutorial_mark(ui, success);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new((width - 450.0).max(280.0), 44.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(heading("交互教程", 15.0).color(ACCENT));
-                                if exercise == Exercise::Health {
-                                    ui.label(mono(format!("{health} HP")).color(if success {
-                                        ACCENT
-                                    } else {
-                                        AMBER
-                                    }));
+                    ui.label(heading("交互教程", 13.).color(ACCENT));
+                    ui.add_enabled_ui(!self.scanner.running(), |ui| {
+                        ComboBox::from_id_salt("tutorial-exercise")
+                            .width(123.)
+                            .selected_text(exercise.label())
+                            .show_ui(ui, |ui| {
+                                for item in Exercise::ALL {
+                                    ui.selectable_value(&mut exercise, item, item.label());
                                 }
                             });
-                            ui.add(
-                                egui::Label::new(muted(step).size(12.0))
-                                    .truncate()
-                                    .show_tooltip_when_elided(false),
-                            )
-                            .on_hover_text(step);
-                        },
-                    );
+                    });
+                    if exercise == Exercise::Health {
+                        ui.label(mono(format!("{health} HP")).color(if success {
+                            ACCENT
+                        } else {
+                            AMBER
+                        }));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         reset = quiet(ui, "重置教程").clicked();
                         if exercise == Exercise::Pointer {
-                            pointer = primary(ui, "打开指针搜索").clicked();
+                            pointer = primary(ui, "指针搜索").clicked();
                         } else {
                             ui.add_enabled_ui(
                                 round > 0 && !changed && !self.scanner.running(),
@@ -212,22 +207,26 @@ impl Studio {
                                 },
                             );
                         }
-                        ComboBox::from_id_salt("tutorial-exercise")
-                            .width(140.0)
-                            .selected_text(exercise.label())
-                            .show_ui(ui, |ui| {
-                                for item in Exercise::ALL {
-                                    ui.selectable_value(&mut exercise, item, item.label());
-                                }
-                            });
+                        examples = quiet(ui, "示例地址表")
+                            .on_hover_text("载入 6 个已知地址，供核对练习结果")
+                            .clicked();
+                        ui.allocate_ui_with_layout(
+                            ui.available_size(),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(egui::Label::new(muted(step)).truncate())
+                                    .on_hover_text(step);
+                            },
+                        );
                     });
                 });
             });
         if reset {
-            if self.snapshot_dirty() {
-                self.confirmation = Some(Confirmation::ResetTutorial);
-            } else {
-                self.start_tutorial();
+            self.request_change(Confirmation::ResetTutorial);
+        } else if examples {
+            match tutorial.demo.table() {
+                Ok(table) => self.request_change(Confirmation::ExampleTable(table)),
+                Err(error) => self.error(error),
             }
         } else if exercise != old_exercise {
             let (kind, mode, default_value) = exercise.scan();
@@ -235,10 +234,15 @@ impl Studio {
                 .snapshot()
                 .and_then(|image| exercise.current_value(image))
                 .unwrap_or_else(|| default_value.to_owned());
-            if let Some(tutorial) = self.tutorial.as_mut() {
-                tutorial.exercise = exercise;
+            match self.scanner.tutorial_setup(kind, mode, &value) {
+                Ok(()) => {
+                    if let Some(tutorial) = self.tutorial.as_mut() {
+                        tutorial.exercise = exercise;
+                    }
+                    self.notice(format!("练习已切换为{}。", exercise.label()));
+                }
+                Err(error) => self.error(error),
             }
-            self.scanner.tutorial_setup(kind, mode, &value);
         } else if mutate {
             self.change_tutorial_value(exercise);
         } else if pointer {
@@ -270,32 +274,6 @@ impl Studio {
             Err(error) => self.error(format!("无法改变教程快照 · {error}")),
         }
     }
-}
-
-fn tutorial_mark(ui: &mut Ui, complete: bool) {
-    let (mark, _) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
-    ui.painter().rect_filled(mark, 7, DEEP);
-    let midpoint = mark.center();
-    let points = if complete {
-        vec![
-            midpoint + Vec2::new(-8.0, 0.0),
-            midpoint + Vec2::new(-2.0, 6.0),
-            midpoint + Vec2::new(9.0, -6.0),
-        ]
-    } else {
-        vec![
-            midpoint + Vec2::new(-10.0, 0.0),
-            midpoint + Vec2::new(-6.0, 0.0),
-            midpoint + Vec2::new(-3.0, -6.0),
-            midpoint + Vec2::new(1.0, 6.0),
-            midpoint + Vec2::new(4.0, 0.0),
-            midpoint + Vec2::new(10.0, 0.0),
-        ]
-    };
-    ui.painter().add(egui::Shape::line(
-        points,
-        Stroke::new(1.6_f32, Color32::from_rgb(190, 228, 177)),
-    ));
 }
 
 #[cfg(test)]

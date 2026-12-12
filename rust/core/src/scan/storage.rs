@@ -1,3 +1,4 @@
+pub(super) mod workspace;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -8,18 +9,24 @@ use crate::memory::{open_regular, save_with};
 use crate::{Error, Kind, MAX_SNAPSHOT_LEN, Result, Snapshot, ValueType};
 
 use super::candidates::{Candidates, TILE_MAX_RECORD_BYTES, TILE_SIZE};
-use super::mixed::NUMERIC_KINDS;
-use super::{Grid, NumericScan, Scan, Search};
+use super::mixed::{NUMERIC_KINDS, checked_count};
+use super::{Grid, Scan, Search, SearchFamily};
 
 // Little-endian: magic and version, optional type, shared snapshot metadata,
 // each lane's metadata, compact result tiles, raw snapshots, then CRC-32.
 const MAGIC: &[u8; 8] = b"CESCAN\x1a\n";
 const SINGLE: u16 = 1;
 const MIXED: u16 = 2;
+const BIT_OFFSETS: u16 = 3;
+const TEXT_ENCODINGS: u16 = 4;
+const GROUP: u16 = 5;
+const BIT_HEADER_LEN: usize = 34 + 8 * 34;
+const TEXT_HEADER_LEN: usize = 34 + 2 * 34;
 const SINGLE_HEADER_LEN: usize = 68;
 const MIXED_HEADER_LEN: usize = 202;
 const CHECKSUM_LEN: usize = 4;
-const TYPES: [Kind; 15] = [
+// These IDs are part of the on-disk format. Append new encodings only.
+const TYPES: [Kind; 20] = [
     Kind::U8,
     Kind::U16,
     Kind::U32,
@@ -35,21 +42,39 @@ const TYPES: [Kind; 15] = [
     Kind::Bytes,
     Kind::Bits,
     Kind::Group,
+    Kind::CodePage(crate::LegacyEncoding::Gbk),
+    Kind::CodePage(crate::LegacyEncoding::Gb18030),
+    Kind::CodePage(crate::LegacyEncoding::Big5),
+    Kind::CodePage(crate::LegacyEncoding::Windows1252),
+    Kind::CodePage(crate::LegacyEncoding::ShiftJis),
 ];
 const MAX_FILE_LEN: usize = MAX_SNAPSHOT_LEN
-    + MAX_SNAPSHOT_LEN.div_ceil(TILE_SIZE) * TILE_MAX_RECORD_BYTES * NUMERIC_KINDS.len()
-    + MIXED_HEADER_LEN
+    + MAX_SNAPSHOT_LEN.div_ceil(TILE_SIZE) * TILE_MAX_RECORD_BYTES * 8
+    + BIT_HEADER_LEN
+    + crate::value::MAX_VALUE_TEXT_LEN
+    + 5
     + CHECKSUM_LEN;
 
 pub(super) fn save(scan: &Scan, path: &Path, overwrite: bool) -> Result<()> {
     save_lanes(std::slice::from_ref(scan), SINGLE, path, overwrite)
 }
 
-pub(super) fn save_mixed(scan: &NumericScan, path: &Path, overwrite: bool) -> Result<()> {
-    save_lanes(&scan.lanes, MIXED, path, overwrite)
+pub(super) fn save_search(scan: &Search, path: &Path, overwrite: bool) -> Result<()> {
+    let version = match scan.family() {
+        SearchFamily::Single(_) => SINGLE,
+        SearchFamily::Numeric => MIXED,
+        SearchFamily::BitOffsets => BIT_OFFSETS,
+        SearchFamily::TextEncodings => TEXT_ENCODINGS,
+    };
+    save_lanes(scan.lanes(), version, path, overwrite)
 }
 
 fn save_lanes(scans: &[Scan], version: u16, path: &Path, overwrite: bool) -> Result<()> {
+    let group = scans[0]
+        .group
+        .as_ref()
+        .and_then(crate::Pattern::group_source);
+    let version = if group.is_some() { GROUP } else { version };
     let (shared, snapshots) = Shared::from_scan(&scans[0]);
     shared.validate()?;
     let lanes = scans.iter().map(Lane::from_scan).collect::<Vec<_>>();
@@ -61,8 +86,15 @@ fn save_lanes(scans: &[Scan], version: u16, path: &Path, overwrite: bool) -> Res
         };
         output.write_all(MAGIC)?;
         output.write_all(&version.to_le_bytes())?;
-        if version == SINGLE {
-            write_type(&mut output, scans[0].ty)?;
+        if version != MIXED {
+            for scan in scans {
+                write_type(&mut output, scan.ty)?;
+            }
+        }
+        if let Some((expression, case_sensitive)) = group {
+            output.write_all(&[u8::from(case_sensitive)])?;
+            output.write_all(&(expression.len() as u32).to_le_bytes())?;
+            output.write_all(expression.as_bytes())?;
         }
         shared.write(&mut output)?;
         for lane in &lanes {
@@ -85,7 +117,7 @@ fn save_lanes(scans: &[Scan], version: u16, path: &Path, overwrite: bool) -> Res
 pub(super) fn load(path: &Path) -> Result<Scan> {
     match load_file(path, false)? {
         Search::Single(scan) => Ok(scan),
-        Search::All(_) => Err(invalid("全部数值类型的扫描文件需要使用 Search 加载")),
+        _ => Err(invalid("多类型扫描文件需要使用 Search 加载")),
     }
 }
 
@@ -108,7 +140,30 @@ fn load_file(path: &Path, allow_mixed: bool) -> Result<Search> {
         return Err(invalid("此文件不是有效的扫描文件"));
     }
     let version = u16::from_le_bytes(read(&mut input)?);
+    let mut group = None;
     let (types, header_len) = match version {
+        GROUP => {
+            let ty = read_type(&mut input)?;
+            let [flag] = read(&mut input)?;
+            let len = u32::from_le_bytes(read(&mut input)?) as usize;
+            if ty.kind() != Kind::Group
+                || flag > 1
+                || len > crate::value::MAX_VALUE_TEXT_LEN
+                || len as u64 > file_len
+            {
+                return Err(invalid("扫描文件的分组条件无效"));
+            }
+            let mut bytes = vec![0u8; len];
+            input.read_exact(&mut bytes)?;
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| invalid("分组条件不是有效的 UTF-8"))?;
+            let pattern = crate::Pattern::parse(Kind::Group, text, flag == 1)?;
+            if pattern.ty() != ty {
+                return Err(invalid("扫描文件的分组宽度不一致"));
+            }
+            group = Some(pattern);
+            (vec![ty], SINGLE_HEADER_LEN + 5 + len)
+        }
         SINGLE => (vec![read_type(&mut input)?], SINGLE_HEADER_LEN),
         MIXED if allow_mixed => (
             NUMERIC_KINDS
@@ -117,7 +172,22 @@ fn load_file(path: &Path, allow_mixed: bool) -> Result<Search> {
                 .collect::<Result<Vec<_>>>()?,
             MIXED_HEADER_LEN,
         ),
-        MIXED => return Err(invalid("全部数值类型的扫描文件需要使用 Search 加载")),
+        BIT_OFFSETS | TEXT_ENCODINGS if allow_mixed => {
+            let (count, header) = if version == BIT_OFFSETS {
+                (8, BIT_HEADER_LEN)
+            } else {
+                (2, TEXT_HEADER_LEN)
+            };
+            (
+                (0..count)
+                    .map(|_| read_type(&mut input))
+                    .collect::<Result<Vec<_>>>()?,
+                header,
+            )
+        }
+        MIXED | BIT_OFFSETS | TEXT_ENCODINGS => {
+            return Err(invalid("多类型扫描文件需要使用 Search 加载"));
+        }
         _ => return Err(invalid("此扫描文件版本不受支持")),
     };
     let shared = Shared::read(&mut input)?;
@@ -147,6 +217,7 @@ fn load_file(path: &Path, allow_mixed: bool) -> Result<Search> {
         .into_iter()
         .zip(candidates)
         .map(|(lane, candidates)| Scan {
+            group: group.clone(),
             grid: lane.grid,
             candidates: Arc::new(candidates),
             ty: lane.ty,
@@ -155,10 +226,10 @@ fn load_file(path: &Path, allow_mixed: bool) -> Result<Search> {
             previous: snapshots[baseline].clone(),
             round: shared.round,
         });
-    if version == SINGLE {
+    if matches!(version, SINGLE | GROUP) {
         Ok(Search::Single(scans.next().unwrap()))
     } else {
-        Ok(Search::All(NumericScan::from_lanes(scans.collect())))
+        Ok(Search::from_parallel(scans.collect()))
     }
 }
 
@@ -338,17 +409,36 @@ fn validate_lanes(shared: &Shared, lanes: &[Lane], version: u16) -> Result<()> {
     for lane in lanes {
         lane.validate(shared.bytes_len)?;
     }
-    if version == SINGLE {
+    if matches!(version, SINGLE | GROUP) {
         return Ok(());
     }
-    let common = lanes[0].grid;
-    if common.count == 0 {
-        return if lanes.iter().all(|lane| lane.grid.count == 0) {
-            Ok(())
-        } else {
-            Err(invalid("全部数值类型的扫描范围不一致"))
-        };
+    let valid = match version {
+        MIXED => lanes.iter().map(|lane| lane.ty.kind()).eq(NUMERIC_KINDS),
+        BIT_OFFSETS => {
+            lanes.len() == 8
+                && lanes.iter().enumerate().all(|(index, lane)| {
+                    lane.ty.kind() == Kind::Bits
+                        && lane.ty.bit_start() as usize == index
+                        && lane.ty.len() == lanes[0].ty.len()
+                })
+        }
+        TEXT_ENCODINGS => lanes
+            .iter()
+            .map(|lane| lane.ty.kind())
+            .eq([Kind::Utf8, Kind::Utf16]),
+        _ => false,
+    };
+    if !valid {
+        return Err(invalid("扫描文件中的类型组合无效"));
     }
+    checked_count(lanes.iter().map(|lane| lane.grid.count))?;
+    let Some(common) = lanes
+        .iter()
+        .map(|lane| lane.grid)
+        .find(|grid| grid.count > 0)
+    else {
+        return Ok(());
+    };
     // Across all widths there must be a common inclusive end address capable
     // of producing the saved slot counts for their shared address alignment.
     let (mut lo, mut hi) = (0, shared.bytes_len as u64 - 1);
@@ -356,10 +446,13 @@ fn validate_lanes(shared: &Shared, lanes: &[Lane], version: u16) -> Result<()> {
         let grid = lane.grid;
         let width = lane.ty.width() as u64;
         if grid.count == 0 {
-            hi = hi.min(common.first as u64 + width - 2);
+            let upper = (common.first as u64 + width)
+                .checked_sub(2)
+                .ok_or_else(|| invalid("扫描文件中的地址范围不一致"))?;
+            hi = hi.min(upper);
         } else {
             if grid.first != common.first || grid.stride != common.stride {
-                return Err(invalid("全部数值类型的扫描起址或对齐方式不一致"));
+                return Err(invalid("多类型扫描的起址或对齐方式不一致"));
             }
             let last_end = grid.offset(grid.count - 1) as u64 + width - 1;
             lo = lo.max(last_end);
@@ -369,33 +462,59 @@ fn validate_lanes(shared: &Shared, lanes: &[Lane], version: u16) -> Result<()> {
         }
     }
     if lo > hi {
-        return Err(invalid("全部数值类型的扫描范围不一致"));
+        return Err(invalid("多类型扫描的范围不一致"));
     }
     Ok(())
 }
 
+// A type record stays six bytes. Native IDs 0..19 and their bit offset
+// retain the original layout. Custom IDs use their numeric storage ID,
+// flag 7 for a definition, flag 4 for big endian, then decimal places.
+// The stored width is checked independently for both forms.
+const CUSTOM: u8 = 0x80;
+const BIG_ENDIAN: u8 = 0x10;
+
 fn write_type(output: &mut impl Write, ty: ValueType) -> Result<()> {
-    let kind = TYPES
+    let mut id = TYPES
         .iter()
-        .position(|&kind| kind == ty.kind())
-        .ok_or_else(|| invalid("此扫描文件版本不支持该值类型"))?;
-    output.write_all(&[kind as u8, ty.bit_start()])?;
+        .position(|&kind| kind == ty.kind().storage_kind())
+        .ok_or_else(|| invalid("此扫描文件版本不支持该值类型"))? as u8;
+    let parameter = match ty.kind() {
+        Kind::Custom(format) => {
+            id |= CUSTOM;
+            if format.is_big_endian() {
+                id |= BIG_ENDIAN;
+            }
+            format.decimals()
+        }
+        _ => ty.bit_start(),
+    };
+    output.write_all(&[id, parameter])?;
     output.write_all(&(ty.len() as u32).to_le_bytes())?;
     Ok(())
 }
 
 fn read_type(input: &mut impl Read) -> Result<ValueType> {
-    let [kind, bit_start] = read(input)?;
+    let [id, parameter] = read(input)?;
+    let custom = id & CUSTOM != 0;
+    let base = if custom {
+        id & !(CUSTOM | BIG_ENDIAN)
+    } else {
+        id
+    };
     let kind = *TYPES
-        .get(usize::from(kind))
+        .get(usize::from(base))
         .ok_or_else(|| invalid("扫描文件中的值类型无效"))?;
     let len = u32::from_le_bytes(read(input)?) as usize;
-    let ty = if kind == Kind::Bits {
-        ValueType::bits(bit_start, len)?
+    let ty = if custom {
+        let format = crate::NumericFormat::new(kind, id & BIG_ENDIAN != 0, parameter)?;
+        ValueType::new(Kind::Custom(format), len)?
+    } else if kind == Kind::Bits {
+        ValueType::bits(parameter, len)?
     } else {
         ValueType::new(kind, len)?
     };
-    if ty.len() != len || ty.bit_start() != bit_start {
+    if ty.len() != len || (!custom && ty.bit_start() != parameter) {
         return Err(invalid("扫描文件中的值宽度或起始位无效"));
     }
     Ok(ty)

@@ -1,8 +1,22 @@
 //! Read-only binary metadata and typed views over developer-provided bytes.
 
+mod compare;
+mod dump;
+mod dump_scan;
 mod layouts;
+mod managed;
+mod references;
+mod structure;
+mod symbols;
+pub use compare::*;
+pub use dump::*;
+pub use dump_scan::*;
+pub use managed::*;
+pub use structure::*;
+pub use symbols::*;
 
 pub use layouts::*;
+pub use references::*;
 
 use std::path::Path;
 
@@ -41,6 +55,8 @@ pub struct BinarySection {
     /// File bytes mapped to this section, excluding file-alignment padding.
     pub file_size: Option<u64>,
     pub kind: String,
+    /// Non-allocated ELF metadata has no virtual mapping even if its section address is zero.
+    pub mapped: bool,
 }
 
 /// Inspect PE, ELF, or thin Mach-O headers and section data ranges.
@@ -61,6 +77,7 @@ pub fn inspect_binary(data: &[u8]) -> Result<BinaryInfo> {
     let image_base = file.relative_address_base();
     let entry_point = entry_address(&file, binary_format, image_base)?;
     let mut sections = Vec::new();
+    let mut name_bytes = 0;
     for section in file.sections() {
         if sections.len() >= MAX_BINARY_SECTIONS {
             return Err(Error::Invalid("文件节区数量超出上限".to_owned()));
@@ -74,13 +91,10 @@ pub fn inspect_binary(data: &[u8]) -> Result<BinaryInfo> {
                 "编号为 {index} 的节区名称超出长度限制"
             )));
         }
-        let mut name = String::with_capacity(raw_name.len());
-        for character in String::from_utf8_lossy(raw_name).chars() {
-            if character.is_control() {
-                name.extend(character.escape_default());
-            } else {
-                name.push(character);
-            }
+        let name = display_name(raw_name);
+        name_bytes += name.len();
+        if name_bytes > 4 * 1024 * 1024 {
+            return Err(Error::Invalid("节区名称总长度超出 4 MiB 限制".to_owned()));
         }
         let (file_offset, file_size) = match section.file_range() {
             Some((offset, size)) => {
@@ -110,6 +124,7 @@ pub fn inspect_binary(data: &[u8]) -> Result<BinaryInfo> {
             file_offset,
             file_size,
             kind: format!("{:?}", section.kind()),
+            mapped: !matches!(section.flags(),object::SectionFlags::Elf{sh_flags} if sh_flags & u64::from(object::elf::SHF_ALLOC) == 0),
         });
     }
     Ok(BinaryInfo {
@@ -123,6 +138,18 @@ pub fn inspect_binary(data: &[u8]) -> Result<BinaryInfo> {
         file_size: data.len(),
         sections,
     })
+}
+
+fn display_name(raw: &[u8]) -> String {
+    let mut name = String::with_capacity(raw.len());
+    for character in String::from_utf8_lossy(raw).chars() {
+        if character.is_control() {
+            name.extend(character.escape_default());
+        } else {
+            name.push(character);
+        }
+    }
+    name
 }
 
 fn entry_address(file: &object::File<'_>, format: BinaryFormat, base: u64) -> Result<u64> {
@@ -213,6 +240,10 @@ pub fn disassemble(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructureField {
     pub name: String,
+    /// Original CE Customtype name, independent of the numeric definition.
+    pub custom_name: Option<String>,
+    /// CE pointer metadata, retained separately from its raw storage type.
+    pub reference: Option<StructureReference>,
     pub offset: i64,
     pub value_type: ValueType,
     pub show_hex: bool,
@@ -238,6 +269,10 @@ pub fn read_structure(image: &Snapshot, base: u64, fields: &[StructureField]) ->
                 value: None,
                 error: None,
             };
+            if field.value_type.kind() == crate::Kind::UnboundCustom {
+                row.error = Some("自定义类型尚未绑定，请编辑字段指定数值格式".into());
+                return row;
+            }
             let result = add_offset(base, field.offset).and_then(|address| {
                 row.address = Some(address);
                 let bytes = image.read(address, field.value_type.width())?;

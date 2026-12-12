@@ -6,12 +6,18 @@ use std::{
 };
 
 use ce_core::{
-    Address, AddressBase, Error, PointerOptions, PointerResults, Progress, Snapshot, ValueType,
-    parse_address, recheck_pointers, scan_pointers,
+    Address, AddressBase, Error, PointerConstraints, PointerOptions, PointerSet, Progress,
+    Snapshot, ValueType, parse_address, parse_address_offset, scan_pointers_with,
 };
 use eframe::egui;
 
-use crate::{FileTask, Studio, theme};
+use crate::{FileTask, Studio, Tab, theme};
+
+mod lifecycle;
+mod options;
+mod rows;
+use lifecycle::Pending;
+use options::FilterDraft;
 
 use super::{TypeInput, empty, feedback, hex_field, signed_hex};
 
@@ -21,11 +27,22 @@ pub(super) struct PointerView {
     offset_input: String,
     alignment: usize,
     job: Option<PointerJob>,
-    data: Option<PointerData>,
+    pending: Option<Pending>,
+    original_path: Option<PathBuf>,
+    imported_paths: Vec<PathBuf>,
+    checked_path: Option<PathBuf>,
+    comparison_file: bool,
+    original_dirty: bool,
+    dirty: bool,
+    data: Option<Arc<PointerSet>>,
+    filters: FilterDraft,
+    comparison_base: String,
+    rebase: bool,
     comparison_target: String,
     comparison: Option<(PathBuf, Snapshot)>,
-    checked: Option<(u64, Vec<Address>)>,
+    checked: Option<Arc<PointerSet>>,
     selected: Option<usize>,
+    last_click: Option<(usize, f64)>,
     watch_type: TypeInput,
     error: Option<String>,
     status: Option<String>,
@@ -40,11 +57,22 @@ impl Default for PointerView {
             alignment: options.alignment as usize,
             options,
             job: None,
+            pending: None,
+            original_path: None,
+            imported_paths: Vec::new(),
+            checked_path: None,
+            comparison_file: false,
+            original_dirty: false,
+            dirty: false,
             data: None,
+            filters: FilterDraft::default(),
+            comparison_base: String::new(),
+            rebase: false,
             comparison_target: String::new(),
             comparison: None,
             checked: None,
             selected: None,
+            last_click: None,
             watch_type: TypeInput::default(),
             error: None,
             status: None,
@@ -52,16 +80,11 @@ impl Default for PointerView {
     }
 }
 
-struct PointerData {
-    target: u64,
-    width: usize,
-    results: Arc<PointerResults>,
-}
-
 enum JobOutput {
-    Scanned(PointerData),
+    Scanned(PointerSet),
+    Imported(PathBuf, PointerSet),
     Loaded(PathBuf, Snapshot),
-    Checked(u64, Vec<Address>),
+    Checked(PointerSet),
 }
 
 struct PointerJob {
@@ -72,6 +95,7 @@ struct PointerJob {
 
 enum PointerAction {
     ChooseComparison,
+    File(FileTask),
     View(u64),
     Add(Address, ValueType),
 }
@@ -83,26 +107,24 @@ impl Studio {
         comparison: Snapshot,
         comparison_target: u64,
     ) {
-        self.views.pointers.target_changed();
-        self.views.pointers = PointerView::default();
-        let state = &mut self.views.pointers;
-        state.target = format!("{target:X}");
-        state.comparison_target = format!("{comparison_target:X}");
-        state.comparison = Some((PathBuf::from("教程：指针迁移快照"), comparison));
+        self.views.pointers.replace_with(Pending::Tutorial {
+            target,
+            comparison,
+            comparison_target,
+        });
     }
 
     pub(crate) fn pointers_view(&mut self, ui: &mut egui::Ui) {
-        let Some(image) = self.editor.as_ref().map(|editor| editor.image().clone()) else {
-            empty(
-                ui,
-                "尚未打开快照",
-                "指针扫描需要包含目标地址的快照，可打开包含内存字节的文件或载入教程。",
-            );
-            return;
-        };
+        let image = self.snapshot().cloned();
+        let blocked = self.file_job.is_some() || self.has_pointer_modal();
         let state = &mut self.views.pointers;
-        state.poll(ui.ctx());
-        if state.target.is_empty() {
+        if let Some(path) = state.poll(ui.ctx()) {
+            self.remember_file(FileTask::OpenPointers, &path, 0);
+        }
+        let state = &mut self.views.pointers;
+        if let Some(image) = &image
+            && state.target.is_empty()
+        {
             state.target = format!("{:X}", image.base());
         }
         let table_width = self.views.table.pointer_width;
@@ -111,20 +133,41 @@ impl Studio {
             .id_salt("pointers_view")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                state.controls(ui, &image);
-                ui.add_space(8.0);
-                if state.data.is_some() {
-                    if state.comparison_controls(ui, &image) {
-                        action = Some(PointerAction::ChooseComparison);
+                if blocked {
+                    ui.disable();
+                }
+                if let Some(image) = &image {
+                    state.controls(ui, image, &mut action);
+                } else {
+                    if ui.button("打开指针结果…").clicked() {
+                        action = Some(PointerAction::File(FileTask::OpenPointers));
                     }
-                    ui.add_space(8.0);
-                    let result_action = state.results(ui, &image, table_width);
-                    if result_action.is_some() {
-                        action = result_action;
+                    if let Some(status) = &state.status {
+                        ui.label(theme::muted(status));
+                    }
+                    if let Some(error) = &state.error {
+                        feedback(ui, error);
+                    }
+                    if state.data.is_none() {
+                        empty(
+                            ui,
+                            "尚未打开快照",
+                            "可先打开 .ceptr 指针结果浏览，或载入快照后扫描。",
+                        );
+                    }
+                }
+                if state.data.is_some() {
+                    ui.add_space(4.);
+                    state.comparison_controls(ui, image.as_ref(), &mut action);
+                    ui.add_space(4.);
+                    if let Some(next) = state.results(ui, image.as_ref(), table_width) {
+                        action = Some(next);
                     }
                 }
             });
+        self.views.pointers.confirmation(ui.ctx());
         match action {
+            Some(PointerAction::File(task)) => self.open_file_dialog(task),
             Some(PointerAction::ChooseComparison) => {
                 self.open_file_dialog(FileTask::OpenPointerComparison)
             }
@@ -135,13 +178,44 @@ impl Studio {
     }
 
     pub(crate) fn load_pointer_comparison_file(&mut self, path: PathBuf) {
-        let Some(image) = self.editor.as_ref().map(|editor| editor.image()) else {
+        let state = &mut self.views.pointers;
+        let Some(data) = &state.data else {
+            self.error("请先扫描指针或打开指针结果");
             return;
         };
-        let state = &mut self.views.pointers;
-        let base = image.base();
+        let base = if state.comparison_base.trim().is_empty() {
+            data.source_base
+        } else {
+            match parse_address(&state.comparison_base) {
+                Ok(base) => base,
+                Err(err) => {
+                    self.error(err);
+                    return;
+                }
+            }
+        };
         state.start_job("载入复核文件", move |_| {
             Snapshot::load(&path, base).map(|snapshot| JobOutput::Loaded(path, snapshot))
+        });
+    }
+
+    pub(crate) fn open_pointer_results(&mut self, path: PathBuf) {
+        self.tab = Tab::Pointers;
+        self.views.pointers.replace_with(Pending::Open(path));
+    }
+
+    pub(crate) fn save_pointer_results(&mut self, path: PathBuf, overwrite: bool) {
+        let state = &self.views.pointers;
+        if state.job.is_some() {
+            self.error("请先等待当前任务完成。");
+            return;
+        }
+        let Some(set) = state.checked.as_ref().or(state.data.as_ref()).cloned() else {
+            self.error("当前没有指针结果可保存");
+            return;
+        };
+        self.save_worker(FileTask::SavePointers, path, overwrite, move |path| {
+            set.save(path, overwrite)
         });
     }
 }
@@ -151,14 +225,7 @@ impl PointerView {
         if let Some(job) = self.job.take() {
             job.progress.cancel();
         }
-        self.target.clear();
-        self.data = None;
-        self.comparison_target.clear();
-        self.comparison = None;
-        self.checked = None;
-        self.selected = None;
-        self.status = None;
-        self.error = None;
+        *self = Self::default();
     }
 
     fn start_job(
@@ -190,335 +257,77 @@ impl PointerView {
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.job else {
-            return;
-        };
+    fn poll(&mut self, ctx: &egui::Context) -> Option<PathBuf> {
+        let job = self.job.as_ref()?;
         let result = match job.receiver.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(40));
-                return;
+                return None;
             }
-            Err(mpsc::TryRecvError::Disconnected) => Err(Error::Invalid("后台任务意外停止".into())),
+            Err(_) => Err(Error::Invalid("后台指针任务提前结束".into())),
         };
         let cancelled = job.progress.is_cancelled();
         self.job = None;
         if cancelled {
             self.status = Some("任务已取消".into());
-            return;
+            return None;
         }
         match result {
-            Ok(JobOutput::Scanned(data)) => {
-                if self.comparison.is_none() || self.comparison_target.is_empty() {
-                    self.comparison_target = format!("{:X}", data.target);
-                }
-                self.selected = (!data.results.paths.is_empty()).then_some(0);
-                self.status = Some(format!(
-                    "扫描完成，找到 {} 条路径",
-                    data.results.paths.len()
-                ));
-                self.data = Some(data);
-                self.checked = None;
+            Ok(JobOutput::Scanned(data)) => self.install(data, false),
+            Ok(JobOutput::Imported(path, data)) => {
+                self.comparison = None;
+                self.install(data, true);
+                self.original_path = Some(path.clone());
+                return Some(path);
             }
             Ok(JobOutput::Loaded(path, image)) => {
+                self.comparison_base = format!("{:X}", image.base());
                 self.comparison = Some((path, image));
-                self.checked = None;
-                self.selected = None;
-                self.status = Some("复核文件已载入".into());
+                self.comparison_file = true;
+                self.status = Some("复核快照已载入，请核对目标地址后执行复核".into());
             }
-            Ok(JobOutput::Checked(target, paths)) => {
-                self.selected = (!paths.is_empty()).then_some(0);
-                self.status = Some(format!("复核完成，保留 {} 条路径", paths.len()));
-                self.checked = Some((target, paths));
+            Ok(JobOutput::Checked(set)) => {
+                self.last_click = None;
+                self.selected = (!set.results.paths.is_empty()).then_some(0);
+                self.status = Some(format!("复核完成，保留 {} 条路径", set.results.paths.len()));
+                self.checked = Some(Arc::new(set));
+                self.checked_path = None;
+                self.dirty = true;
             }
             Err(Error::Cancelled) => self.status = Some("任务已取消".into()),
             Err(error) => self.error = Some(format!("任务失败：{error}")),
         }
+        None
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, image: &Snapshot) {
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::section(ui, "指针扫描");
-                ui.label(theme::muted("查找在快照中能够解析到目标地址的路径。"));
-            });
-            ui.add_space(2.0);
-            let mut start = false;
-            ui.add_enabled_ui(self.job.is_none(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("目标地址");
-                    let input = ui.add(hex_field(&mut self.target, "十六进制地址", 144.0));
-                    ui.separator();
-                    ui.label("指针宽度");
-                    ui.selectable_value(&mut self.options.pointer_width, 4, "32 位");
-                    ui.selectable_value(&mut self.options.pointer_width, 8, "64 位");
-                    ui.label("最大层数");
-                    ui.add(egui::DragValue::new(&mut self.options.max_depth).range(1..=16));
-                    ui.label("最大偏移");
-                    ui.add(hex_field(&mut self.offset_input, "1000", 72.0));
-                    start = theme::primary(ui, "扫描指针").clicked()
-                        || (input.lost_focus()
-                            && ui.is_enabled()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("地址对齐");
-                    ui.add(egui::DragValue::new(&mut self.alignment).range(0..=4096));
-                    ui.label(theme::muted("0 为指针宽度，1 为逐字节"));
-                    ui.separator();
-                    ui.label("结果上限");
-                    ui.add(
-                        egui::DragValue::new(&mut self.options.max_results)
-                            .range(1..=100_000)
-                            .speed(20),
-                    );
-                });
-            });
-            if start {
-                let input = parse_address(&self.target).and_then(|target| {
-                    image.offset(target)?;
-                    let max_offset = parse_address(&self.offset_input)?;
-                    Ok((target, max_offset))
-                });
-                match input {
-                    Ok((target, max_offset)) => {
-                        let image = image.clone();
-                        let options = PointerOptions {
-                            max_offset,
-                            alignment: self.alignment as u64,
-                            ..self.options.clone()
-                        };
-                        self.start_job("扫描指针", move |progress| {
-                            let results = scan_pointers(&image, target, &options, progress)?;
-                            Ok(JobOutput::Scanned(PointerData {
-                                target,
-                                width: options.pointer_width,
-                                results: Arc::new(results),
-                            }))
-                        });
-                        ui.ctx().request_repaint_after(Duration::from_millis(40));
-                    }
-                    Err(error) => self.error = Some(format!("扫描参数无效：{error}")),
-                }
-            }
-            if let Some(job) = &self.job {
-                ui.horizontal(|ui| {
-                    ui.label(job.title);
-                    if job.title == "载入复核文件" {
-                        ui.spinner();
-                    } else {
-                        ui.add(
-                            egui::ProgressBar::new(job.progress.fraction())
-                                .desired_width(210.0)
-                                .show_percentage(),
-                        );
-                    }
-                    if ui
-                        .add_enabled(!job.progress.is_cancelled(), egui::Button::new("取消"))
-                        .clicked()
-                    {
-                        job.progress.cancel();
-                    }
-                });
-            }
-            if let Some(status) = &self.status {
-                ui.label(theme::muted(status));
-            }
-            if let Some(error) = &self.error {
-                feedback(ui, error);
-            }
-        });
-    }
-
-    fn comparison_controls(&mut self, ui: &mut egui::Ui, current: &Snapshot) -> bool {
-        let mut select = false;
-        let Some((width, results)) = self
-            .data
-            .as_ref()
-            .map(|data| (data.width, Arc::clone(&data.results)))
-        else {
-            return select;
-        };
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                theme::section(ui, "复核指针");
-                if ui
-                    .add_enabled(self.job.is_none(), egui::Button::new("选择复核快照"))
-                    .clicked()
-                {
-                    select = true;
-                }
-                if let Some((path, _)) = &self.comparison {
-                    ui.label(theme::muted(
-                        path.file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy(),
-                    ))
-                    .on_hover_text(path.display().to_string());
-                    if theme::quiet(ui, "使用当前快照").clicked() {
-                        self.comparison = None;
-                        self.checked = None;
-                        self.selected = None;
-                    }
-                } else {
-                    ui.label(theme::muted("当前快照"));
-                }
-                ui.label("复核地址");
-                ui.add(hex_field(
-                    &mut self.comparison_target,
-                    "移动后的目标",
-                    135.0,
-                ));
-                if ui
-                    .add_enabled(
-                        self.job.is_none() && !results.paths.is_empty(),
-                        egui::Button::new("执行复核"),
-                    )
-                    .clicked()
-                {
-                    let image = self
-                        .comparison
-                        .as_ref()
-                        .map(|(_, image)| image)
-                        .unwrap_or(current)
-                        .clone();
-                    match parse_address(&self.comparison_target)
-                        .and_then(|target| image.offset(target).map(|_| target))
-                    {
-                        Ok(target) => {
-                            self.start_job("复核指针", move |progress| {
-                                recheck_pointers(&image, target, &results.paths, width, progress)
-                                    .map(|paths| JobOutput::Checked(target, paths))
-                            });
-                            ui.ctx().request_repaint_after(Duration::from_millis(40));
-                        }
-                        Err(error) => self.error = Some(format!("复核地址无效：{error}")),
-                    }
-                }
-            });
-        });
-        select
-    }
-
-    fn results(
-        &mut self,
-        ui: &mut egui::Ui,
-        image: &Snapshot,
-        table_width: usize,
-    ) -> Option<PointerAction> {
-        let data = self.data.as_ref()?;
-        let mut action = None;
-        let mut restore = false;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (target, rows) = self
-                .checked
-                .as_ref()
-                .map_or((data.target, &data.results.paths), |(target, rows)| {
-                    (*target, rows)
-                });
-            ui.horizontal_wrapped(|ui| {
-                theme::section(
-                    ui,
-                    if self.checked.is_some() {
-                        "复核结果"
-                    } else {
-                        "扫描结果"
-                    },
-                );
-                ui.label(theme::muted(format!(
-                    "{} 条路径 · {} 位指针",
-                    rows.len(),
-                    data.width * 8
-                )));
-                ui.label(theme::mono(format!("目标 {target:016X}")));
-                if self.checked.is_some() && theme::quiet(ui, "查看原扫描结果").clicked() {
-                    restore = true;
-                }
-                if data.results.truncated {
-                    ui.label(egui::RichText::new("原扫描达到结果或搜索上限").color(theme::AMBER));
-                }
-            });
-            if rows.is_empty() {
-                ui.add_space(8.0);
-                ui.label(theme::muted("没有找到解析到目标的路径。"));
-                return;
-            }
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("pointer_rows")
-                .max_height(270.0)
-                .auto_shrink([false, true])
-                .show_rows(ui, 25.0, rows.len(), |ui, range| {
-                    for index in range {
-                        let address = &rows[index];
-                        let offsets = address
-                            .offsets
-                            .iter()
-                            .copied()
-                            .map(signed_hex)
-                            .collect::<Vec<_>>()
-                            .join(" → ");
-                        let text = format!("{}  →  {offsets}", address.base_expression());
-                        let accepted = ui
-                            .add_sized(
-                                [ui.available_width(), 25.0],
-                                egui::Button::selectable(
-                                    self.selected == Some(index),
-                                    theme::mono(&text),
-                                )
-                                .small()
-                                .truncate(),
-                            )
-                            .on_hover_text(&text);
-                        accepted.context_menu(|ui| {
-                            if ui.button("复制完整路径").clicked() {
-                                ui.ctx().copy_text(text.clone());
-                                ui.close();
-                            }
-                        });
-                        if accepted.clicked() {
-                            self.selected = Some(index);
-                        }
-                        if accepted.double_clicked()
-                            && let AddressBase::Absolute(root) = address.base
-                            && image.offset(root).is_ok()
-                        {
-                            action = Some(PointerAction::View(root));
-                        }
-                    }
-                });
-            if let Some(address) = self.selected.and_then(|index| rows.get(index)) {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    self.watch_type.ui(ui, "pointer_watch_type", false);
-                    let add = ui
-                        .add_enabled(table_width == data.width, egui::Button::new("添加到地址表"));
-                    if table_width != data.width {
-                        add.on_disabled_hover_text("请先在地址表的解析设置中选择相同的指针位宽。");
-                        ui.label(theme::muted("地址表指针位宽与此结果不同"));
-                    } else if add.clicked() {
-                        match self.watch_type.value_type() {
-                            Ok(ty) => action = Some(PointerAction::Add(address.clone(), ty)),
-                            Err(error) => self.error = Some(format!("数据类型无效：{error}")),
-                        }
-                    }
-                    if let AddressBase::Absolute(root) = address.base
-                        && image.offset(root).is_ok()
-                        && theme::quiet(ui, "查看根地址").clicked()
-                    {
-                        action = Some(PointerAction::View(root));
-                    }
-                });
-            }
-        });
-        if restore {
-            self.checked = None;
-            self.selected = (!data.results.paths.is_empty()).then_some(0);
+    fn install(&mut self, data: PointerSet, imported: bool) {
+        if self.comparison.is_none() || self.comparison_target.is_empty() {
+            self.comparison_target = format!("{:X}", data.target);
         }
-        action
+        self.target = format!("{:X}", data.target);
+        self.options.pointer_width = data.pointer_width;
+        self.comparison_base = format!(
+            "{:X}",
+            self.comparison
+                .as_ref()
+                .map_or(data.source_base, |(_, image)| image.base())
+        );
+        self.last_click = None;
+        self.selected = (!data.results.paths.is_empty()).then_some(0);
+        let title = if imported {
+            "已打开指针结果"
+        } else {
+            "扫描完成"
+        };
+        self.status = Some(format!("{title}，找到 {} 条路径", data.results.paths.len()));
+        self.dirty = !imported;
+        self.original_dirty = self.dirty;
+        self.data = Some(Arc::new(data));
+        self.original_path = None;
+        self.imported_paths.clear();
+        self.checked_path = None;
+        self.checked = None;
+        self.rebase = false;
     }
 }

@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "id": "samples.tutorial",
+  "name": "教程批量编辑",
+  "version": "1.0.0",
+  "description": "检查教程快照范围及生命值，并建议一次修改生命值和单精度字段。",
+  "access": "preview",
+  "source": "-- 仅使用内置练习，修改先进入预览。\nlocal base = snapshotBase()\nassert(base == 0x10000000 and snapshotSize() == 0x4000,\n       \"请先载入内置教程\")\n\nlocal hp, value = base + 0x1A0, base + 0x2B0\nlocal current = readInteger(hp)\nassert(current == 100 or current == 73,\n       \"请使用初始或受伤练习\")\nemit(\"原始生命值\", current, hp)\nemit(\"原始单精度\", readFloat(value), value)\n\n-- 读取仍返回原始值。应用后可一次撤销整批。\nwriteInteger(hp, 1000)\nwriteFloat(value, 42.5)\n"
+}

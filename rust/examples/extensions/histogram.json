@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "id": "samples.histogram",
+  "name": "字节分布",
+  "version": "1.0.0",
+  "description": "采样前 4096 个字节，统计各高四位出现的次数。",
+  "access": "inspect",
+  "source": "-- 仅采样开头 4096 字节，汇总高四位分布。\nlocal n = math.min(snapshotSize(), 4096)\nlocal bytes = readBytes(snapshotBase(), n, true)\nlocal buckets = {}\nfor i = 0, 15 do buckets[i] = 0 end\nfor _, byte in ipairs(bytes) do\n    local group = byte >> 4\n    buckets[group] = buckets[group] + 1\nend\nfor group = 0, 15 do\n    emit(string.format(\"%X0–%XF\", group, group), buckets[group])\nend\n"
+}

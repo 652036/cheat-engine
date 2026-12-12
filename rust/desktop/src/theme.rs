@@ -4,17 +4,17 @@ use crate::egui::{
 };
 use std::{borrow::Cow, sync::Arc};
 
-pub(crate) const PAPER: Color32 = Color32::from_rgb(244, 243, 236);
-pub(crate) const PANEL: Color32 = Color32::from_rgb(254, 253, 249);
-pub(crate) const INK: Color32 = Color32::from_rgb(29, 41, 35);
-pub(crate) const MUTED: Color32 = Color32::from_rgb(80, 97, 87);
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(25, 86, 65);
-pub(crate) const AMBER: Color32 = Color32::from_rgb(152, 79, 39);
-pub(crate) const LINE: Color32 = Color32::from_rgb(218, 223, 211);
-pub(crate) const SOFT: Color32 = Color32::from_rgb(231, 239, 229);
-pub(crate) const ERROR: Color32 = Color32::from_rgb(145, 47, 43);
-pub(crate) const DEEP: Color32 = Color32::from_rgb(21, 49, 39);
-const HOVER: Color32 = Color32::from_rgb(43, 112, 86);
+pub(crate) const PAPER: Color32 = Color32::from_rgb(236, 240, 245);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(255, 255, 255);
+pub(crate) const INK: Color32 = Color32::from_rgb(26, 39, 56);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(75, 93, 114);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(16, 86, 165);
+pub(crate) const AMBER: Color32 = Color32::from_rgb(151, 73, 17);
+pub(crate) const LINE: Color32 = Color32::from_rgb(190, 201, 216);
+pub(crate) const SOFT: Color32 = Color32::from_rgb(226, 238, 253);
+pub(crate) const ERROR: Color32 = Color32::from_rgb(169, 43, 41);
+pub(crate) const DEEP: Color32 = Color32::from_rgb(18, 58, 112);
+const HOVER: Color32 = Color32::from_rgb(14, 102, 194);
 
 fn display_family() -> FontFamily {
     FontFamily::Name(Arc::from("workbench-display"))
@@ -53,12 +53,12 @@ pub(crate) fn install(ctx: &Context) {
     style.visuals.panel_fill = PAPER;
     style.visuals.window_fill = PANEL;
     style.visuals.window_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.window_corner_radius = CornerRadius::same(12);
-    style.visuals.menu_corner_radius = CornerRadius::same(7);
-    style.visuals.faint_bg_color = Color32::from_rgb(245, 246, 239);
+    style.visuals.window_corner_radius = CornerRadius::same(4);
+    style.visuals.menu_corner_radius = CornerRadius::same(3);
+    style.visuals.faint_bg_color = Color32::from_rgb(243, 246, 249);
     style.visuals.extreme_bg_color = Color32::WHITE;
     style.visuals.code_bg_color = SOFT;
-    style.visuals.selection.bg_fill = Color32::from_rgb(207, 227, 207);
+    style.visuals.selection.bg_fill = Color32::from_rgb(186, 216, 251);
     style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     style.visuals.hyperlink_color = ACCENT;
     style.visuals.warn_fg_color = AMBER;
@@ -67,8 +67,9 @@ pub(crate) fn install(ctx: &Context) {
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
     style.visuals.widgets.noninteractive.bg_fill = PAPER;
     style.visuals.widgets.inactive.bg_fill = PANEL;
-    style.visuals.widgets.inactive.weak_bg_fill = PANEL;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(248, 250, 253);
+    style.visuals.widgets.inactive.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgb(167, 181, 198));
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK);
     style.visuals.widgets.hovered.bg_fill = SOFT;
     style.visuals.widgets.hovered.weak_bg_fill = SOFT;
@@ -84,20 +85,20 @@ pub(crate) fn install(ctx: &Context) {
         &mut style.visuals.widgets.active,
         &mut style.visuals.widgets.open,
     ] {
-        widget.corner_radius = CornerRadius::same(6);
+        widget.corner_radius = CornerRadius::same(3);
         widget.expansion = 0.0;
     }
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.interact_size = Vec2::new(44.0, 29.0);
+    style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+    style.spacing.button_padding = Vec2::new(7.0, 3.0);
+    style.spacing.interact_size = Vec2::new(38.0, 23.0);
     style.spacing.combo_width = 176.0;
-    style.spacing.window_margin = Margin::same(18);
+    style.spacing.window_margin = Margin::same(14);
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(11.5));
+        .insert(TextStyle::Small, FontId::proportional(12.0));
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(14.0));
+        .insert(TextStyle::Body, FontId::proportional(13.0));
     style
         .text_styles
         .insert(TextStyle::Button, FontId::proportional(13.0));
@@ -106,8 +107,9 @@ pub(crate) fn install(ctx: &Context) {
         .insert(TextStyle::Monospace, FontId::monospace(13.0));
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::new(24.0, display_family()));
+        .insert(TextStyle::Heading, FontId::new(18.0, display_family()));
     ctx.set_style(style);
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
 }
 
 #[must_use]
@@ -134,19 +136,19 @@ pub(crate) fn muted(text: impl Into<String>) -> RichText {
 }
 
 pub(crate) fn section(ui: &mut Ui, text: &str) -> Response {
-    ui.label(heading(text, 18.0))
+    ui.label(heading(text, 14.0))
 }
 
 pub(crate) fn card() -> Frame {
     Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, LINE))
-        .inner_margin(Margin::same(16))
-        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::same(7))
+        .corner_radius(CornerRadius::same(2))
 }
 
 pub(crate) fn primary(ui: &mut Ui, text: &str) -> Response {
-    primary_size(ui, text, Vec2::new(0.0, 32.0))
+    primary_size(ui, text, Vec2::new(0.0, 24.0))
 }
 
 pub(crate) fn primary_size(ui: &mut Ui, text: &str, size: Vec2) -> Response {

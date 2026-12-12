@@ -160,7 +160,10 @@ impl Demo {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Table { entries })
+        Ok(Table {
+            entries,
+            ..Default::default()
+        })
     }
 
     /// Write the three tutorial snapshots and the matching address table.

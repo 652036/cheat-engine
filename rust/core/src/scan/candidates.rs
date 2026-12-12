@@ -1,4 +1,7 @@
+use super::Progress;
+use super::selection::{Coverage, ResultRows};
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use crate::{Error, Result};
 
@@ -102,6 +105,51 @@ impl Candidates {
         }
     }
 
+    // Selection is expressed in visible row numbers, not grid indices. Reuse
+    // whole unchanged tiles, including their shared rank indexes and bitmaps.
+    pub(super) fn filter_rows(
+        &self,
+        grid_count: usize,
+        mut row: usize,
+        rows: &ResultRows,
+        keep: bool,
+        progress: &Progress,
+    ) -> Result<Self> {
+        let mut filtered = Vec::with_capacity(self.tile_count());
+        for index in 0..self.tile_count() {
+            progress.check()?;
+            let (start, hits) = match self {
+                Self::Grid(len) => {
+                    let start = index * TILE_SIZE;
+                    (start, Hits::Prefix(TILE_SIZE.min(len - start)))
+                }
+                Self::Tiled { tiles, .. } => (tiles[index].start, tiles[index].hits.clone()),
+            };
+            let count = hits.len();
+            let end = row + count;
+            match rows.coverage(row..end) {
+                Coverage::Full if keep => filtered.push((start, hits)),
+                Coverage::Empty if !keep => filtered.push((start, hits)),
+                Coverage::Partial => {
+                    let mut at = row;
+                    let mut builder = HitBuilder::new(TILE_SIZE.min(grid_count - start));
+                    hits.indices().try_each(|index| {
+                        if rows.contains(at) == keep {
+                            builder.push(index);
+                        }
+                        at += 1;
+                        Ok(())
+                    })?;
+                    filtered.push((start, builder.finish()));
+                }
+                _ => {}
+            }
+            row = end;
+            progress.advance(count);
+        }
+        Ok(Self::from_tiles(filtered, grid_count))
+    }
+
     pub(super) fn storage_len(&self) -> (usize, usize) {
         match self {
             Self::Grid(_) => (0, 0),
@@ -127,7 +175,9 @@ impl Candidates {
             match &tile.hits {
                 Hits::Prefix(_) => continue,
                 Hits::Sparse(indices) => {
-                    for (chunk, index) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(indices) {
+                    for (chunk, index) in
+                        bytes.as_chunks_mut::<2>().0.iter_mut().zip(indices.iter())
+                    {
                         *chunk = index.to_le_bytes();
                     }
                 }
@@ -190,7 +240,7 @@ impl Candidates {
                         .iter()
                         .copied()
                         .map(u16::from_le_bytes)
-                        .collect::<Box<[_]>>();
+                        .collect::<Arc<[_]>>();
                     if usize::from(indices[count - 1]) >= capacity
                         || !indices.windows(2).all(|pair| pair[0] < pair[1])
                     {
@@ -217,7 +267,7 @@ impl Candidates {
                     {
                         return Err(invalid_candidates());
                     }
-                    Hits::Bitmap(Bitmap::new(count, words))
+                    Hits::Bitmap(Arc::new(Bitmap::new(count, words)))
                 }
                 _ => return Err(invalid_candidates()),
             };
@@ -241,11 +291,11 @@ fn invalid_candidates() -> Error {
     Error::Invalid("扫描文件中的结果位置或数量无效".into())
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Hits {
     Prefix(usize),
-    Sparse(Box<[u16]>),
-    Bitmap(Bitmap),
+    Sparse(Arc<[u16]>),
+    Bitmap(Arc<Bitmap>),
 }
 
 impl Hits {
@@ -457,8 +507,8 @@ impl HitBuilder {
     pub(super) fn finish(self) -> Hits {
         match self.storage {
             Storage::Prefix => Hits::Prefix(self.len),
-            Storage::Sparse(indices) => Hits::Sparse(indices.into_boxed_slice()),
-            Storage::Bitmap(words) => Hits::Bitmap(Bitmap::new(self.len, words)),
+            Storage::Sparse(indices) => Hits::Sparse(indices.into()),
+            Storage::Bitmap(words) => Hits::Bitmap(Arc::new(Bitmap::new(self.len, words))),
         }
     }
 }

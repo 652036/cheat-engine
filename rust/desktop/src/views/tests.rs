@@ -44,7 +44,7 @@ impl ViewHarness {
                     Tab::Table => studio.table_view(ui),
                     Tab::Pointers => studio.pointers_view(ui),
                     Tab::Analysis => studio.analysis_view(ui),
-                    Tab::Scan => {}
+                    _ => {}
                 });
                 studio.file_dialog_ui(ctx);
             },
@@ -125,6 +125,23 @@ impl ViewHarness {
         self.idle(studio);
     }
 
+    fn press(&mut self, studio: &mut Studio, modifiers: Modifiers, key: egui::Key) {
+        self.idle(studio);
+        for pressed in [true, false] {
+            self.frame(
+                studio,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+        }
+        self.idle(studio);
+    }
+
     fn type_text(&mut self, studio: &mut Studio, value: &str) {
         self.frame(studio, vec![Event::Text(value.to_owned())]);
     }
@@ -201,8 +218,13 @@ fn table_edits_freezes_and_clears_state_on_target_replacement() {
     assert_eq!(studio.snapshot().unwrap().bytes(), 1000_u32.to_le_bytes());
     ui.click(&mut studio, "冻结当前值");
     assert!(studio.has_table_freezes());
+    // Simulate the data source changing independently of the UI. Manual
+    // writes through Studio must now refuse to overwrite a frozen value.
     studio
-        .apply_patches(vec![Patch {
+        .editor
+        .as_mut()
+        .unwrap()
+        .apply(vec![Patch {
             address: 0x1000,
             bytes: 5_u32.to_le_bytes().to_vec(),
         }])
@@ -292,6 +314,8 @@ fn structure_import_chooses_one_layout_and_preserves_unsaved_edits_until_confirm
     let first = StructureLayout {
         name: "第一模板".into(),
         fields: vec![StructureField {
+            reference: None,
+            custom_name: None,
             name: "第一字段".into(),
             offset: 0,
             value_type: ValueType::new(Kind::U8, 1).unwrap(),
@@ -301,6 +325,8 @@ fn structure_import_chooses_one_layout_and_preserves_unsaved_edits_until_confirm
     let second = StructureLayout {
         name: "第二模板".into(),
         fields: vec![StructureField {
+            reference: None,
+            custom_name: None,
             name: "第二字段".into(),
             offset: -1,
             value_type: ValueType::new(Kind::U16, 1).unwrap(),
@@ -352,7 +378,10 @@ fn structure_import_chooses_one_layout_and_preserves_unsaved_edits_until_confirm
 
     studio.save_structure_file(output.clone(), false);
     ui.wait_for(&mut studio, |_, studio| !studio.structure_job_running());
-    assert_eq!(StructureLayout::load(&output).unwrap().layouts, [second]);
+    assert_eq!(
+        StructureLayout::load(&output).unwrap().layouts,
+        [first, second]
+    );
 }
 
 #[test]
@@ -411,4 +440,111 @@ fn watch_write_and_freeze_are_disabled_outside_a_cooperative_hosts_allowed_range
         studio.snapshot().unwrap().read(0x1004, 4).unwrap(),
         [2, 0, 0, 0]
     );
+}
+
+#[path = "memory/workflows.rs"]
+mod memory_workflows;
+
+#[path = "analysis/workflows.rs"]
+mod analysis_workflows;
+
+#[test]
+fn structure_references_open_one_level_at_a_time_and_return_to_the_unmodified_root() {
+    let source = r#"<Structures><Structure Name="Root"><Elements>
+        <Element Description="对象" Offset="0" Vartype="Pointer" Bytesize="4" ChildStruct="Child" ChildStructStart="4"/>
+        </Elements></Structure>
+        <Structure Name="Child"><Elements>
+        <Element Offset="4" Description="内容" Vartype="Pointer" Bytesize="4" Nested="1">
+          <Structure Name="Leaf"><Elements><Element Offset="0" Description="得分" Vartype="4 Bytes" Bytesize="4"/></Elements></Structure>
+        </Element></Elements></Structure></Structures>"#;
+    let layouts = StructureLayout::parse(source).unwrap().layouts;
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("source.csx");
+    let output = directory.path().join("saved.csx");
+    std::fs::write(&input, source).unwrap();
+    let mut data = vec![0; 16];
+    data[..4].copy_from_slice(&0x100c_u32.to_le_bytes());
+    data[12..].copy_from_slice(&12345_u32.to_le_bytes());
+    let mut studio = studio_with(Snapshot::new(0x1000, data).unwrap(), Tab::Analysis);
+    let mut ui = ViewHarness::new(920.0, 640.0);
+    studio.load_structure_file(input);
+    ui.wait_for(&mut studio, |ui, _| ui.contains("选择要载入的结构"));
+    ui.click_where(
+        &mut studio,
+        |text| text.starts_with("Root ·"),
+        "root layout",
+    );
+    ui.click(&mut studio, "载入所选结构");
+    assert!(ui.contains("对象"));
+    assert!(!ui.contains("得分"));
+    ui.click(&mut studio, "展开指针");
+    assert!(ui.contains("内容"));
+    assert!(ui.contains("0000000000001008"));
+    assert!(!ui.contains("得分"));
+    ui.click(&mut studio, "展开内嵌");
+    assert!(ui.contains("得分"));
+    assert!(ui.contains("12345"));
+    assert!(!ui.contains("新增字段"));
+    ui.click(&mut studio, "返回上一级");
+    assert!(ui.contains("展开内嵌"));
+    ui.click(&mut studio, "返回上一级");
+    assert!(ui.contains("对象"));
+    assert!(ui.contains("导出全部 CSX"));
+    assert!(!studio.has_unsaved_structure());
+    studio.save_structure_file(output.clone(), false);
+    ui.wait_for(&mut studio, |_, studio| !studio.structure_job_running());
+    assert_eq!(StructureLayout::load(&output).unwrap().layouts, layouts);
+
+    studio
+        .append_structure_layouts(vec![layouts[1].clone()])
+        .unwrap();
+    let before = studio.table.clone();
+    let mut conflict = layouts.clone();
+    conflict[1].fields[0].offset = 16;
+    assert!(studio.append_structure_layouts(conflict).is_err());
+    assert_eq!(studio.table, before, "append must be atomic");
+    studio.append_structure_layouts(layouts.clone()).unwrap();
+    assert_eq!(
+        studio.table.structures,
+        [layouts[1].clone(), layouts[0].clone()]
+    );
+}
+
+#[test]
+fn failed_import_and_lossy_source_overwrite_leave_structure_edits_and_original_intact() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("partial.csx");
+    let bad = directory.path().join("broken.csx");
+    let saved = directory.path().join("saved.csx");
+    let text = r#"<Structures><Structure Name="original"><Elements>
+        <Element Description="保留字段" Vartype="Byte" Bytesize="1" Offset="0"/>
+        <Element Description="未知字段" Vartype="Other" Bytesize="1" Offset="1"/>
+    </Elements></Structure></Structures>"#;
+    std::fs::write(&source, text).unwrap();
+    std::fs::write(&bad, "<Structures>").unwrap();
+    let mut studio = studio_with(
+        Snapshot::new(0x1000, vec![1, 2, 3, 4]).unwrap(),
+        Tab::Analysis,
+    );
+    let mut ui = ViewHarness::new(1140.0, 760.0);
+    studio.load_structure_file(source.clone());
+    ui.wait_for(&mut studio, |ui, _| ui.contains("保留字段"));
+    ui.click(&mut studio, "original");
+    ui.type_text(&mut studio, "X");
+    assert!(studio.has_unsaved_structure());
+    studio.load_structure_file(bad);
+    ui.wait_for(&mut studio, |_, studio| !studio.structure_job_running());
+    assert!(studio.has_unsaved_structure());
+    assert!(ui.contains("保留字段"));
+    studio.save_structure_file(source.clone(), true);
+    ui.wait_for(&mut studio, |_, studio| !studio.structure_job_running());
+    assert!(studio.has_unsaved_structure());
+    assert!(ui.contains("另存为新文件"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+    studio.save_structure_file(saved.clone(), false);
+    ui.wait_for(&mut studio, |_, studio| !studio.structure_job_running());
+    assert!(!studio.has_unsaved_structure());
+    let saved = StructureLayout::load(&saved).unwrap();
+    assert!(saved.layouts[0].name.contains('X'));
+    assert_eq!(saved.layouts[0].fields[0].name, "保留字段");
 }

@@ -1,4 +1,8 @@
 use crate::{Error, Result};
+mod custom;
+mod legacy;
+pub use custom::NumericFormat;
+pub use legacy::LegacyEncoding;
 use std::fmt::{self, Write};
 use std::str::FromStr;
 
@@ -6,7 +10,7 @@ use std::str::FromStr;
 pub const MAX_VALUE_WIDTH: usize = 1024 * 1024;
 pub(crate) const MAX_VALUE_TEXT_LEN: usize = 4 * MAX_VALUE_WIDTH;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     U8,
     U16,
@@ -20,18 +24,39 @@ pub enum Kind {
     F64,
     Utf8,
     Utf16,
+    CodePage(LegacyEncoding),
     Bytes,
     Bits,
     Group,
+    Custom(NumericFormat),
+    /// A CE table or layout retained a type name without a usable definition.
+    /// Only importers can create this inert placeholder.
+    #[serde(skip)]
+    UnboundCustom,
 }
 
 impl Kind {
+    pub const fn storage_kind(self) -> Self {
+        match self {
+            Self::Custom(format) => format.base(),
+            other => other,
+        }
+    }
+
+    pub const fn is_big_endian(self) -> bool {
+        matches!(self, Self::Custom(format) if format.is_big_endian())
+    }
+
     pub fn is_int(self) -> bool {
-        self.integer().is_some()
+        self.storage_kind().integer().is_some()
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Self::F32 | Self::F64)
+        matches!(self.storage_kind(), Self::F32 | Self::F64)
+    }
+
+    pub const fn is_text(self) -> bool {
+        matches!(self, Self::Utf8 | Self::Utf16 | Self::CodePage(_))
     }
 
     pub fn is_numeric(self) -> bool {
@@ -66,16 +91,22 @@ impl Kind {
             Self::F64 => "f64",
             Self::Utf8 => "utf8",
             Self::Utf16 => "utf16",
+            Self::CodePage(encoding) => encoding.name(),
             Self::Bytes => "bytes",
             Self::Bits => "bits",
             Self::Group => "group",
+            Self::Custom(_) => "custom",
+            Self::UnboundCustom => "unbound-custom",
         }
     }
 }
 
 impl fmt::Display for Kind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
+        match self {
+            Self::Custom(format) => format.fmt(formatter),
+            _ => formatter.write_str(self.name()),
+        }
     }
 }
 
@@ -103,17 +134,20 @@ impl FromStr for Kind {
         ]
         .into_iter()
         .find(|kind| text.eq_ignore_ascii_case(kind.name()))
+        .or_else(|| text.parse().ok().map(Self::CodePage))
+        .or_else(|| text.parse().ok().map(Self::Custom))
         .ok_or_else(|| Error::Invalid(format!("未知的值类型：{text}")))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Number {
+    /// Exact storage units. For fixed point, divide by 10^decimals for display.
     Int(i128),
     Float(f64),
 }
 
-/// 固定宽度的小端值类型。文本长度以编码单元计，位字段长度以位计。
+/// 固定宽度的值类型。内置数值使用小端序。文本长度以编码单元计，位字段长度以位计。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValueType {
     kind: Kind,
@@ -132,6 +166,12 @@ impl ValueType {
             });
         }
         let len = match kind {
+            Kind::Custom(format) => format.width(),
+            Kind::UnboundCustom => {
+                return Err(Error::Invalid(
+                    "自定义类型尚未绑定，请先指定数值格式".into(),
+                ));
+            }
             Kind::F32 => 4,
             Kind::F64 => 8,
             Kind::Bits => return Self::bits(0, len),
@@ -152,6 +192,16 @@ impl ValueType {
             len,
             bit_start: 0,
         })
+    }
+
+    /// A CSX field declares a byte width. A legacy CT has only a name, so
+    /// its unknown width stays zero. Neither can be used for I/O or scans.
+    pub(crate) fn unbound_custom(width: usize) -> Self {
+        Self {
+            kind: Kind::UnboundCustom,
+            len: width,
+            bit_start: 0,
+        }
     }
 
     /// 从首字节低位开始计数的位字段，可跨越相邻字节。
@@ -194,6 +244,9 @@ impl ValueType {
 
     pub fn format(self, data: &[u8], hex: bool) -> Result<String> {
         let data = self.field(data)?;
+        if let Kind::Custom(format) = self.kind {
+            return format.format(data, hex);
+        }
         if self.kind.is_numeric() && hex {
             let digits = self.width() * 2;
             return Ok(format!("{:0digits$X}", read_le(data)));
@@ -204,6 +257,15 @@ impl ValueType {
         Ok(match self.kind {
             Kind::F32 => f32::from_bits(read_le(data) as u32).to_string(),
             Kind::F64 => f64::from_bits(read_le(data) as u64).to_string(),
+            Kind::CodePage(encoding) => {
+                let text = data.split(|byte| *byte == 0).next().unwrap_or(data);
+                encoding
+                    .decode(text)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("无效或截断的 {} 字符串", encoding.label()))
+                    })?
+                    .into_owned()
+            }
             Kind::Utf8 => {
                 let text = data.split(|byte| *byte == 0).next().unwrap_or(data);
                 std::str::from_utf8(text)
@@ -243,6 +305,8 @@ impl ValueType {
             return Ok(value.to_le_bytes()[..width].to_vec());
         }
         Ok(match self.kind {
+            Kind::Custom(format) => format.encode(value, hex)?,
+            Kind::UnboundCustom => return Err(Error::Invalid("未绑定的自定义类型禁止写入".into())),
             Kind::F32 | Kind::F64 if hex => {
                 let raw = parse_hex(value)?;
                 let max = (1u128 << (self.width() * 8)) - 1;
@@ -255,6 +319,12 @@ impl ValueType {
                 .to_le_bytes()
                 .to_vec(),
             Kind::F64 => parse_float(value, Kind::F64)?.to_le_bytes().to_vec(),
+            Kind::CodePage(encoding) => {
+                let mut encoded = encoding.encode(value)?;
+                self.check_text_len(encoded.len())?;
+                encoded.resize(self.width(), 0);
+                encoded
+            }
             Kind::Utf8 => {
                 self.check_text_len(value.len())?;
                 let mut encoded = vec![0; self.width()];
@@ -287,6 +357,7 @@ impl ValueType {
             return Ok(Number::Int(integer_from_raw(read_le(data), width, signed)));
         }
         Ok(match self.kind {
+            Kind::Custom(format) => format.number(data)?,
             Kind::F32 => Number::Float(f32::from_bits(read_le(data) as u32) as f64),
             Kind::F64 => Number::Float(f64::from_bits(read_le(data) as u64)),
             Kind::Bits => Number::Int(self.extract_bits(data) as i128),
@@ -300,6 +371,7 @@ impl ValueType {
             return Ok(Number::Int(parse_integer(value, width, signed, hex)?));
         }
         match self.kind {
+            Kind::Custom(_) => self.number(&self.encode(value, &[], hex)?),
             Kind::F32 | Kind::F64 if hex => self.number(&self.encode(value, &[], true)?),
             Kind::F32 | Kind::F64 => Ok(Number::Float(parse_float(value, self.kind)?)),
             Kind::Bits => Ok(Number::Int(self.parse_bits(value, hex)? as i128)),
@@ -308,6 +380,9 @@ impl ValueType {
     }
 
     fn field(self, data: &[u8]) -> Result<&[u8]> {
+        if self.kind == Kind::UnboundCustom {
+            return Err(Error::Invalid("未绑定的自定义类型禁止读取".into()));
+        }
         data.get(..self.width())
             .ok_or_else(|| Error::Invalid(format!("{} 需要 {} 字节", self.kind, self.width())))
     }
@@ -380,15 +455,20 @@ fn parse_hex(text: &str) -> Result<u128> {
     u128::from_str_radix(digits, 16).map_err(|_| Error::Invalid("十六进制值超出范围".into()))
 }
 
-fn parse_integer(text: &str, width: usize, signed: bool, hex: bool) -> Result<i128> {
-    let text = text.trim();
+fn integer_range(width: usize, signed: bool) -> (i128, i128) {
     let bits = width * 8;
-    let (min, max) = if signed {
+    if signed {
         let magnitude = 1i128 << (bits - 1);
         (-magnitude, magnitude - 1)
     } else {
         (0, (1i128 << bits) - 1)
-    };
+    }
+}
+
+fn parse_integer(text: &str, width: usize, signed: bool, hex: bool) -> Result<i128> {
+    let text = text.trim();
+    let bits = width * 8;
+    let (min, max) = integer_range(width, signed);
     let value = if !hex {
         text.parse::<i128>()
             .map_err(|_| Error::Invalid(format!("无效的整数：{text}")))?

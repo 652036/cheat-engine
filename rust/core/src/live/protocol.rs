@@ -1,8 +1,9 @@
 use super::{LIVE_MAX_BYTES, LiveRange, LiveReceipt, LiveState, validate_ranges};
 use crate::{Error, Result, Snapshot};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"CERDBG01";
 const PREFIX_LEN: usize = 40;
@@ -186,7 +187,7 @@ impl Header {
     }
 }
 
-pub(super) fn open_endpoint(path: &Path, writable: bool) -> Result<File> {
+pub(crate) fn open_endpoint(path: &Path, writable: bool) -> Result<File> {
     check_endpoint_path(path)?;
     if !path.symlink_metadata()?.is_file() {
         return Err(invalid("实时端点必须是普通文件"));
@@ -220,7 +221,7 @@ pub(super) fn open_endpoint(path: &Path, writable: bool) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn check_endpoint_path(path: &Path) -> Result<()> {
+pub(crate) fn check_endpoint_path(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -235,7 +236,7 @@ pub(super) fn check_endpoint_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn locked<T>(
+pub(crate) fn locked<T>(
     file: &File,
     exclusive: bool,
     operation: impl FnOnce(&File) -> Result<T>,
@@ -265,7 +266,11 @@ impl Drop for FileLock<'_> {
     }
 }
 
-fn read_record(file: &File, offset: u64, capacity: usize) -> Result<Option<(u64, Vec<u8>)>> {
+pub(crate) fn read_record(
+    file: &File,
+    offset: u64,
+    capacity: usize,
+) -> Result<Option<(u64, Vec<u8>)>> {
     let mut prefix = [0; RECORD_PREFIX];
     read_at(file, offset, &mut prefix)?;
     let tag = u64_at(&prefix, 0);
@@ -281,7 +286,7 @@ fn read_record(file: &File, offset: u64, capacity: usize) -> Result<Option<(u64,
     Ok(Some((tag, bytes)))
 }
 
-fn write_record(file: &File, offset: u64, tag: u64, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_record(file: &File, offset: u64, tag: u64, bytes: &[u8]) -> Result<()> {
     // Only a committed tag associates the payload and checksum with this record.
     write_at(file, offset, &0_u64.to_le_bytes())?;
     file.sync_data()?;
@@ -331,12 +336,12 @@ pub(super) fn is_unknown_commit(error: &Error) -> bool {
     matches!(error, Error::Io(error) if error.get_ref().is_some_and(|cause| cause.is::<UnknownCommit>()))
 }
 
-fn read_at(mut file: &File, offset: u64, output: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_at(mut file: &File, offset: u64, output: &mut [u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(output)
 }
 
-fn write_at(mut file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_at(mut file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(bytes)
 }
@@ -366,6 +371,21 @@ pub(super) fn u64_at(data: &[u8], start: usize) -> u64 {
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
+}
+
+pub(crate) fn retry_lock<T>(mut task: impl FnMut() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    loop {
+        match task() {
+            Err(Error::Io(error))
+                if error.kind() == ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_millis(350) =>
+            {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]

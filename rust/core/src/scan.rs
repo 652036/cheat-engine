@@ -3,7 +3,11 @@
 mod candidates;
 mod matcher;
 mod mixed;
+mod options;
+mod selection;
 mod storage;
+pub use selection::{MAX_BATCH_ROWS, MAX_CSV_ROWS, ResultRows, RowEdit};
+pub use storage::workspace::*;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,9 +19,10 @@ use rayon::prelude::*;
 use crate::{Error, Kind, Result, Snapshot, ValueType, parse_address};
 use candidates::{Candidates, Hits, Indices, TILE_SIZE};
 use matcher::Matcher;
-pub use mixed::{NumericScan, Search, SearchHit};
+pub use mixed::{NumericScan, ParallelScan, Search, SearchHit};
+pub use options::{SearchFamily, SearchOptions};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
     #[default]
     Exact,
@@ -34,7 +39,7 @@ pub enum Mode {
     Refresh,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FloatMode {
     #[default]
     Exact,
@@ -59,7 +64,8 @@ pub struct RangeSpec {
     pub alignment: Alignment,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Query {
     pub kind: Kind,
     pub mode: Mode,
@@ -77,6 +83,14 @@ pub struct Query {
     pub percentage: bool,
     /// Select all six built-in unsigned integer and floating-point search lanes.
     pub all_numeric: bool,
+}
+
+impl Query {
+    /// Validate a single-lane initial query and obtain its encoded width.
+    pub fn initial_value_type(&self) -> Result<ValueType> {
+        Scan::require_single(self, &SearchOptions::default())?;
+        Matcher::compile(self, None).map(|(ty, _)| ty)
+    }
 }
 
 impl Default for Query {
@@ -149,6 +163,18 @@ impl Progress {
 
     pub(crate) fn advance(&self, count: usize) {
         self.0.done.fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn save_file(
+        &self,
+        path: &Path,
+        overwrite: bool,
+        write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+    ) -> Result<()> {
+        crate::memory::save_with_check(path, overwrite, write, || self.check())?;
+        // Once the atomic rename succeeds a late cancel cannot roll it back.
+        self.0.finished.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn finish(&self) -> Result<()> {
@@ -241,6 +267,7 @@ impl Grid {
 /// An immutable scan round. Cloning shares candidate storage and all snapshot bytes.
 #[derive(Clone, Debug)]
 pub struct Scan {
+    group: Option<crate::Pattern>,
     grid: Grid,
     candidates: Arc<Candidates>,
     ty: ValueType,
@@ -257,10 +284,23 @@ impl Scan {
         range: &RangeSpec,
         progress: &Progress,
     ) -> Result<Self> {
+        Self::first_with_options(image, query, range, &SearchOptions::default(), progress)
+    }
+
+    pub fn first_with_options(
+        image: &Snapshot,
+        query: &Query,
+        range: &RangeSpec,
+        options: &SearchOptions,
+        progress: &Progress,
+    ) -> Result<Self> {
         progress.check()?;
-        Self::require_single(query)?;
-        let (ty, matcher) = Matcher::compile(query, None)?;
-        let grid = Grid::new(image, ty.width(), range)?;
+        Self::require_single(query, options)?;
+        let query = options.normalize(query, None)?;
+        let (ty, matcher) = Matcher::compile(&query, None)?;
+        let range = matcher.adjusted_range(range)?;
+        let grid = Grid::new(image, ty.width(), &range)?;
+        let matcher = matcher.inverted(options.inverse);
         progress.begin(grid.count)?;
         let scan = Self::initial(image, ty, grid, &matcher, progress)?;
         progress.finish()?;
@@ -277,6 +317,7 @@ impl Scan {
         let candidates = Arc::new(Candidates::Grid(grid.count));
         let candidates = Self::filter(grid, &candidates, image, image, matcher, progress)?;
         Ok(Self {
+            group: matcher.group().cloned(),
             grid,
             candidates,
             ty,
@@ -294,11 +335,25 @@ impl Scan {
         reference: Option<&Snapshot>,
         progress: &Progress,
     ) -> Result<Self> {
+        self.next_with_options(image, query, reference, &SearchOptions::default(), progress)
+    }
+
+    pub fn next_with_options(
+        &self,
+        image: &Snapshot,
+        query: &Query,
+        reference: Option<&Snapshot>,
+        options: &SearchOptions,
+        progress: &Progress,
+    ) -> Result<Self> {
         progress.check()?;
-        Self::require_single(query)?;
+        Self::require_single(query, options)?;
+        let query = options.normalize(query, Some(self.ty))?;
         let reference = reference.unwrap_or(&self.image);
         self.validate_layout(image, reference)?;
-        let (_, matcher) = Matcher::compile(query, Some(self.ty))?;
+        let (_, matcher) = Matcher::compile(&query, Some(self.ty))?;
+        matcher.validate_previous_alignment(self.grid, image)?;
+        let matcher = matcher.inverted(options.inverse);
         progress.begin(self.len())?;
         let scan = self.continued(image, reference, &matcher, progress)?;
         progress.finish()?;
@@ -325,6 +380,7 @@ impl Scan {
             progress,
         )?;
         Ok(Self {
+            group: matcher.group().cloned().or_else(|| self.group.clone()),
             grid: self.grid,
             candidates,
             ty: self.ty,
@@ -386,9 +442,9 @@ impl Scan {
         storage::load(path)
     }
 
-    fn require_single(query: &Query) -> Result<()> {
-        if query.all_numeric {
-            Err(Error::Invalid("全部数值类型扫描需要使用 Search".into()))
+    fn require_single(query: &Query, options: &SearchOptions) -> Result<()> {
+        if query.all_numeric || options.any_bit || options.both_strings {
+            Err(Error::Invalid("多类型扫描需要使用 Search".into()))
         } else {
             Ok(())
         }
@@ -418,6 +474,19 @@ impl Scan {
             progress.advance(candidates.len());
             return Ok(Arc::clone(candidates));
         }
+        let equality = matcher.equality();
+        if let Some((_, same)) = equality
+            && std::ptr::eq(image.bytes(), reference.bytes())
+        {
+            progress.advance(candidates.len());
+            return Ok(if same {
+                Arc::clone(candidates)
+            } else {
+                Arc::new(Candidates::Grid(0))
+            });
+        }
+        let byte_equality = equality
+            .filter(|(ty, _)| grid.stride == 1 && ty.width() == 1 && ty.kind() != Kind::Bits);
         let contiguous_byte = if grid.stride == 1 {
             matcher.byte_needle()
         } else {
@@ -426,12 +495,24 @@ impl Scan {
         let filter_tile = |tile| -> Result<(usize, Hits)> {
             let (start, indices) = candidates.tile(tile);
             let capacity = TILE_SIZE.min(grid.count - start);
-            let matches = if let (Some(value), Indices::Prefix(len)) = (contiguous_byte, &indices) {
+            let matches = if let (Some((value, inverse)), Indices::Prefix(len)) =
+                (contiguous_byte, &indices)
+            {
                 let offset = grid.offset(start);
                 matcher::filter_byte_prefix(
                     &image.bytes()[offset..offset + len],
                     capacity,
                     value,
+                    inverse,
+                    progress,
+                )?
+            } else if let (Some((_, same)), Indices::Prefix(len)) = (byte_equality, &indices) {
+                let offset = grid.offset(start);
+                matcher::filter_equal_prefix(
+                    &image.bytes()[offset..offset + len],
+                    &reference.bytes()[offset..offset + len],
+                    capacity,
+                    same,
                     progress,
                 )?
             } else {

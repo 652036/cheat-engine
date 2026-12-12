@@ -1,6 +1,6 @@
 //! Explicitly shared debug buffers. Clients propose edits and the owner applies approved requests.
 
-mod protocol;
+pub(crate) mod protocol;
 
 use crate::{Error, Patch, Result, Snapshot};
 use protocol::{
@@ -48,24 +48,49 @@ pub struct LiveClient {
 }
 
 impl LiveClient {
+    /// Pinned endpoint identity for matching a buffer to an explicitly linked debugger.
+    pub fn endpoint_id(&self) -> [u8; 16] {
+        self.header.id
+    }
+
     /// Open an endpoint and retain that file instance. Requires a complete initial revision.
     /// Read-only access is supported when opening the file for edits is denied.
     pub fn connect(path: &Path) -> Result<Self> {
+        Self::connect_inner(path, false).map(|(client, _)| client)
+    }
+
+    /// Open an endpoint and read its first snapshot under one lock. A busy host
+    /// is retried for up to 350 ms. Use this from a worker thread during setup.
+    pub fn connect_snapshot(path: &Path) -> Result<(Self, LiveState)> {
+        Self::connect_inner(path, true)
+    }
+
+    fn connect_inner(path: &Path, wait: bool) -> Result<(Self, LiveState)> {
         let (file, can_submit) = match open_endpoint(path, true) {
             Ok(file) => (file, true),
             Err(Error::Io(_)) => (open_endpoint(path, false)?, false),
             Err(error) => return Err(error),
         };
-        let header = locked(&file, false, |file| {
-            let header = Header::read(file)?;
-            header.read_state(file)?;
-            Ok(header)
-        })?;
-        Ok(Self {
-            file: Arc::new(Mutex::new(file)),
-            header,
-            can_submit,
-        })
+        let attempt = || {
+            locked(&file, false, |file| {
+                let header = Header::read(file)?;
+                let state = header.read_state(file)?;
+                Ok((header, state))
+            })
+        };
+        let (header, state) = if wait {
+            protocol::retry_lock(attempt)
+        } else {
+            attempt()
+        }?;
+        Ok((
+            Self {
+                file: Arc::new(Mutex::new(file)),
+                header,
+                can_submit,
+            },
+            state,
+        ))
     }
 
     /// Whether this connection opened the endpoint with write access.
@@ -133,6 +158,11 @@ pub struct LiveHost {
 }
 
 impl LiveHost {
+    /// Pinned endpoint identity for matching a buffer to an explicitly linked debugger.
+    pub fn endpoint_id(&self) -> [u8; 16] {
+        self.header.id
+    }
+
     /// Initialize a private local endpoint and move it into `path` without replacing a file.
     pub fn create(path: &Path, image: Snapshot, writable: Vec<LiveRange>) -> Result<Self> {
         check_endpoint_path(path)?;
@@ -176,6 +206,26 @@ impl LiveHost {
             state,
             outcome_uncertain: false,
         })
+    }
+
+    /// Revoke the published ranges when a cooperating owner closes its session.
+    /// Existing clients must reconnect and will then see a read-only snapshot.
+    pub fn retire(&mut self) -> Result<()> {
+        self.check_publishable()?;
+        if self.header.writable.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.header.clone();
+        next.writable.clear();
+        locked(&self.file, true, |file| {
+            self.header.verify(file)?;
+            next.write(file)?;
+            file.sync_data()?;
+            Ok(())
+        })?;
+        self.header = next;
+        self.state.writable.clear();
+        Ok(())
     }
 
     /// The authoritative state owned by this host.

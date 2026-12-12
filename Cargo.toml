@@ -1,0 +1,36 @@
+[workspace]
+members = ["rust/core", "rust/cli", "rust/desktop"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+ce-core = { path = "rust/core" }
+anyhow = "1.0"
+thiserror = "2"
+rayon = "1.10"
+roxmltree = "0.21"
+tempfile = "3.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
+object = { version = "0.37", default-features = false, features = ["std", "read_core", "elf", "pe", "macho", "unaligned"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 8
+
+[profile.dev]
+debug = 1

@@ -1,3 +1,5 @@
+> **Rust 工作台** · 本分支的 Rust 桌面程序、命令行和教程见[中文指南](rust/README.md)。
+
 <p align="center">
     <a href="https://github.com/cheat-engine/cheat-engine/raw/master/Cheat%20Engine/images">
         <img src="https://github.com/cheat-engine/cheat-engine/raw/master/Cheat%20Engine/images/celogo.png" />

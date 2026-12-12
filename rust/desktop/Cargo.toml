@@ -1,0 +1,18 @@
+[package]
+name = "ce-rs"
+description = "CE Rust desktop workbench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ce-core.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
